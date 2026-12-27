@@ -111,8 +111,8 @@ func TestNextAnchor(t *testing.T) {
 		{"not deep enough", Position{}, 8, 4, 3, 3},
 		{"nothing is deep enough", Position{}, 4, 4, 1, 0},
 		{"nothing is accepted", Position{}, 9, 0, 0, 0},
-		{"accepted above the newest deep position", Position{}, 12, 4, 6, 0},
-		{"accepted at the newest deep position", Position{}, 12, 4, 5, 5},
+		{"accepted not deep enough", Position{}, 9, 4, 6, 0},
+		{"accepted above the position, and deep", Position{}, 10, 4, 6, 5},
 		{"there already", stfPosition(5, 4), 9, 5, 5, 0},
 		{"never back", stfPosition(5, 4), 9, 2, 5, 0},
 	} {

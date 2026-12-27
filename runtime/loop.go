@@ -936,6 +936,9 @@ func (s *ownRecords) nextSet() ([]batch.Record, bool, error) {
 // check because each refund is at most its own input's deposit, which
 // the set also holds (see batch.CheckEffects).
 func (l *loop) recut(k uint64, entries []*definition.BatchEntry) error {
+	if l.stf != nil && k < l.rcfg.STF.Anchored() {
+		return l.resync("batch %d: Settlement holds another batch than the one the STF worker's durable root rests on, so a reorg took back that it was accepted", k)
+	}
 	own := l.pos.NextBatchID + uint64(len(l.pending))
 	last, err := l.ownBatch(own - 1)
 	if err != nil {

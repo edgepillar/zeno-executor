@@ -240,33 +240,34 @@ func (s *STF) rollback(cfg Config, forkParent uint64) (Ready, error) {
 // An operator can roll the domain back from a reorg to a fork parent up
 // to ConfirmationDepth momenta below the cursor (Rollback). The STF
 // worker cannot return to a root before its anchor, and the reorg can
-// take back that a batch was accepted. So everything the anchor rests on
-// is at or below the newest committed position that is that far below the
-// cursor: the anchor, and the acceptance of its batches. A rollback then
-// ends at that position or above it, and so does a second one that
-// follows it.
+// take back that a batch was accepted. So the anchor, and the acceptance
+// of its batches, must be that far below the cursor. That holds for one
+// reorg. After its rollback the cursor is lower, and another reorg before
+// it is back can go below the anchor. The domain then has to re-sync.
 //
 // All batches of the anchor must be accepted: one that is not can be cut
 // anew, and its position is then gone.
 func (s *STF) NextAnchor(cfg Config, pos Position, accepted func(height uint64) uint64) (Position, bool, error) {
+	if pos.MomentumHeight <= cfg.ConfirmationDepth {
+		return s.at, false, nil
+	}
 	j, _, err := readSTFJournal(cfg.Layout)
 	if err != nil {
 		return Position{}, false, err
 	}
-	var floor uint64
+	deep := pos.MomentumHeight - cfg.ConfirmationDepth
+	next, to := accepted(deep), s.at
 	for _, p := range j.Positions {
-		if p.MomentumHeight+cfg.ConfirmationDepth <= pos.MomentumHeight {
-			floor = p.MomentumHeight
-		}
-	}
-	next, to := accepted(floor), s.at
-	for _, p := range j.Positions {
-		if p.MomentumHeight <= floor && p.NextBatchID <= next && p.MomentumHeight > to.MomentumHeight {
+		if p.MomentumHeight <= deep && p.NextBatchID <= next && p.MomentumHeight > to.MomentumHeight {
 			to = p
 		}
 	}
 	return to, to != s.at, nil
 }
+
+// Anchored is how many batches the STF worker's anchor holds. None of
+// them can be cut anew.
+func (s *STF) Anchored() uint64 { return s.at.NextBatchID }
 
 // MoveAnchor makes the position to the STF worker's anchor through
 // accept, which returns once it is durable. It writes down where the

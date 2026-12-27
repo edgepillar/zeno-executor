@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -606,6 +607,13 @@ type worldRun struct {
 	// while Settlement's nextBatchId is fullNext.
 	full              bool
 	fullSeq, fullNext uint64
+
+	// top is the highest cursor a reorg found, and again is set once a
+	// reorg came before the executor was back there. An STF worker may
+	// then have to be synced anew.
+	top   uint64
+	again bool
+	syncs int // how often it was
 }
 
 // checkRoom fails when the run went on without room.
@@ -650,6 +658,26 @@ func (w *stfWorld) onChain(pos recovery.Position) bool {
 	return pos.MomentumHeight > 0 && w.moms[pos.MomentumHeight-1].Momentum.Hash == pos.MomentumHash
 }
 
+// synced does what a halt asks for when a second reorg went below the
+// STF worker's durable root: it removes the domain's directory. It
+// reports false for every other error.
+func (r *worldRun) synced(err error) bool {
+	if !errors.Is(err, recovery.ErrHalted) || r.binary == "" || !r.again || !strings.Contains(err.Error(), "the STF worker's durable root") || !strings.Contains(err.Error(), "and re-sync") {
+		return false
+	}
+	// Once every accepted batch is confirmed, that is: the executor no
+	// longer knows its own.
+	for r.w.confirmed() < uint64(len(r.w.accepted)) {
+		r.w.advance(1)
+	}
+	if err := os.RemoveAll(recovery.ResolveLayout(r.cfg.StoragePath, 1).Root); err != nil {
+		r.w.t.Fatal(err)
+	}
+	r.cfg.RollbackReorg, r.anchor, r.top, r.again = nil, types.Hash{}, 0, false
+	r.syncs++
+	return true
+}
+
 // stop ends the run, as a stop or a crash of the STF worker does.
 func (r *worldRun) stop(kill bool) {
 	if kill {
@@ -662,7 +690,7 @@ func (r *worldRun) stop(kill bool) {
 	}
 	select {
 	case err := <-r.done:
-		if errors.Is(err, recovery.ErrHalted) || (!kill && err != nil && !errors.Is(err, recovery.ErrSourceUnavailable)) {
+		if !r.synced(err) && (errors.Is(err, recovery.ErrHalted) || !kill && err != nil && !errors.Is(err, recovery.ErrSourceUnavailable)) {
 			r.w.t.Fatalf("Run: %v", err)
 		}
 	case <-time.After(20 * time.Second):
@@ -736,6 +764,11 @@ func (r *worldRun) reorg(counts map[string]int) int {
 	if parent+finality+w.depth < w.frontier {
 		return 0 // it would take back what is final
 	}
+	if pos.MomentumHeight < r.top {
+		r.again = true
+		counts["reorgs before the executor recovered"]++
+	}
+	r.top = max(r.top, pos.MomentumHeight)
 	counts["accepted batches taken back"] += w.reorg(parent)
 	r.cfg.RollbackReorg = append(r.cfg.RollbackReorg, pos.MomentumHash)
 	return 1
@@ -789,10 +822,12 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 	check := func() {
 		select {
 		case err := <-r.done:
-			if errors.Is(err, recovery.ErrHalted) || !errors.Is(err, recovery.ErrSourceUnavailable) {
-				fail("Run ended: %v", err)
+			if !r.synced(err) {
+				if errors.Is(err, recovery.ErrHalted) || !errors.Is(err, recovery.ErrSourceUnavailable) {
+					fail("Run ended: %v", err)
+				}
+				counts["L1 outages"]++
 			}
-			counts["L1 outages"]++
 			if r.plugin != nil {
 				_ = r.plugin.Close()
 			}
@@ -891,6 +926,7 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 	counts["inputs"] += len(w.inputs)
 	counts["accepted batches"] += len(w.accepted)
 	counts["anchors seen at a start"] += r.moved
+	counts["domains synced anew"] += r.syncs
 	for _, rec := range w.records {
 		counts[fmt.Sprintf("status %d", rec.Status())]++
 	}
