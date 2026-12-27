@@ -565,7 +565,7 @@ func (w *stfWorld) accept(cfg Config) (own bool) {
 	// After a reorg the records are those of the other chain until the
 	// executor has rolled back.
 	pos, here, err := recovery.ReadCursor(layout)
-	here = err == nil && here && w.moms[pos.MomentumHeight-1].Momentum.Hash == pos.MomentumHash
+	here = err == nil && here && w.onChain(pos)
 	if rec, ok, err := recovery.ReadBatchRecord(layout, id); err == nil && ok && here && w.chance(60) && rec.FirstInputSeq == w.inputs[w.nextIn].Ctx.GlobalInputIndex {
 		for end = w.nextIn; w.inputs[end].Ctx.GlobalInputIndex != rec.LastInputSeq; {
 			end++
@@ -600,9 +600,34 @@ type worldRun struct {
 
 	cancel context.CancelFunc
 	done   chan error
+
+	// full is set when this run started without room for a further batch
+	// and with nothing to follow. It must then stay at the input fullSeq
+	// while Settlement's nextBatchId is fullNext.
+	full              bool
+	fullSeq, fullNext uint64
+}
+
+// checkRoom fails when the run went on without room.
+func (r *worldRun) checkRoom() {
+	pos, _, err := recovery.ReadCursor(recovery.ResolveLayout(r.cfg.StoragePath, 1))
+	if err != nil {
+		r.w.t.Fatal(err)
+	}
+	if next, _ := r.w.NextBatchID(1); r.full && next == r.fullNext && pos.LastInputSeq != r.fullSeq {
+		r.w.t.Fatalf("without room above batch %d the run went on from input %d to %d", next, r.fullSeq, pos.LastInputSeq)
+	}
 }
 
 func (r *worldRun) start() {
+	layout := recovery.ResolveLayout(r.cfg.StoragePath, 1)
+	pos, ok, err := recovery.ReadCursor(layout)
+	if err != nil {
+		r.w.t.Fatal(err)
+	}
+	r.fullNext, _ = r.w.NextBatchID(1)
+	r.fullSeq = pos.LastInputSeq
+	r.full = ok && r.w.onChain(pos) && pos.NextBatchID >= r.fullNext+r.cfg.MaxPendingBatches && differs(r.w.t, layout, r.w.accepted[:r.fullNext]) < 0
 	r.pid.Store(0)
 	rt := New(r.cfg)
 	if r.binary == "" {
@@ -617,6 +642,12 @@ func (r *worldRun) start() {
 	r.cancel, r.done = cancel, make(chan error, 1)
 	done := r.done
 	go func() { done <- rt.Run(ctx) }()
+}
+
+// onChain reports whether pos is a position of the current chain, and not
+// of one a reorg replaced.
+func (w *stfWorld) onChain(pos recovery.Position) bool {
+	return pos.MomentumHeight > 0 && w.moms[pos.MomentumHeight-1].Momentum.Hash == pos.MomentumHash
 }
 
 // stop ends the run, as a stop or a crash of the STF worker does.
@@ -698,7 +729,7 @@ func (r *worldRun) reorg(counts map[string]int) int {
 		w.t.Fatal(err)
 	}
 	// The run may have stopped before it rolled back from the last one.
-	if !ok || len(window) < 2 || pos.MomentumHeight > w.heights || w.moms[pos.MomentumHeight-1].Momentum.Hash != pos.MomentumHash {
+	if !ok || len(window) < 2 || pos.MomentumHeight > w.heights || !w.onChain(pos) {
 		return 0
 	}
 	parent := window[w.random.Intn(len(window)-1)].Height
@@ -766,6 +797,7 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 			}
 			r.start()
 		default:
+			r.checkRoom()
 		}
 	}
 	for w.nextIn < len(w.inputs) || w.confirmed() < uint64(len(w.accepted)) {
@@ -782,6 +814,12 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 					counts["own batches accepted"]++
 				}
 			}
+		}
+		if r.full {
+			counts["starts without room"]++
+			time.Sleep(30 * time.Millisecond)
+			check()
+			r.full = false
 		}
 		if w.chance(40) {
 			// Let the executor get as far as the chain is.
