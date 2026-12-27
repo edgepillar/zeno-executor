@@ -170,7 +170,7 @@ func stfWorker(cfg Config, dir string, caps ledger.CapProver, progress func(uint
 		return nil, fmt.Errorf("%w: the STF worker's genesis root %s is not the domain record's genesisStateRoot %s; refusing the domain", runtime.ErrConfig, g, cfg.GenesisStateRoot)
 	}
 	log.Printf("STF worker %s, process %d, at root %s", w.Hello().Revision, w.PID(), w.Hello().Anchor)
-	return batch.NewSTF(w, cfg.DomainID, caps)
+	return batch.NewSTF(w, cfg.DomainID, runtime.RetryCaps(caps, retry))
 }
 
 // exitStatus maps runtime.Run's result and the channel's broken state

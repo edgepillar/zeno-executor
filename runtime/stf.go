@@ -11,6 +11,7 @@ import (
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/internal/batch"
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 	"github.com/Zeno-L2/zeno-executor/internal/stfworker"
@@ -149,6 +150,30 @@ func (c Config) catchUp(stf *batch.STF, executor types.Address, bundles *recover
 	return stf.Root(), nil
 }
 
+// RetryCaps returns src with each failed read tried again under policy.
+// The STF worker waits for the answer in the middle of an input, and one
+// it does not get ends it and the run. The next start applies every
+// batch since the durable root again, with all their reads, so a node
+// that fails now and then must not cost a start each time.
+func RetryCaps(src ledger.CapProver, policy recovery.RetryPolicy) ledger.CapProver {
+	return retryCaps{src, policy.WithDefaults()}
+}
+
+type retryCaps struct {
+	src    ledger.CapProver
+	policy recovery.RetryPolicy
+}
+
+func (r retryCaps) ProveCaps(domainID uint32, height uint64, hash types.Hash, assets []codec.AssetID) (ledger.CapRead, error) {
+	for attempt := 1; ; attempt++ {
+		read, err := r.src.ProveCaps(domainID, height, hash, assets)
+		if err == nil || errors.Is(err, recovery.ErrHalted) || attempt >= r.policy.SourceAttempts {
+			return read, err
+		}
+		time.Sleep(r.policy.SourceInterval)
+	}
+}
+
 // retrySource runs fn again while its error is a source outage, under
 // the configured policy.
 func (c Config) retrySource(fn func() error) error {
@@ -165,6 +190,19 @@ func (c Config) retrySource(fn func() error) error {
 		}
 		time.Sleep(policy.SourceInterval)
 	}
+}
+
+// applyErr turns an error of a re-cut into the run's. A halt it is
+// unless the store, the STF worker or, while that applies the inputs
+// again, L1 failed.
+func applyErr(err error) error {
+	switch {
+	case errors.Is(err, recovery.ErrHalted), errors.Is(err, batch.ErrStore), errors.Is(err, stfworker.ErrGone):
+		return err
+	case errors.Is(err, ledger.ErrCapRead):
+		return fmt.Errorf("%w: %w", recovery.ErrSourceUnavailable, err)
+	}
+	return halt(err)
 }
 
 // catchUpErr marks the errors a restart may not meet again.

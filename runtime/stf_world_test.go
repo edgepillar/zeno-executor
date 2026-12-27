@@ -104,6 +104,7 @@ type stfWorld struct {
 	sends   []worldSend
 	heights uint64
 	version map[uint64]uint64 // how many reorgs each height went through
+	reads   atomic.Int64      // of caps
 
 	mu       sync.Mutex
 	frontier uint64
@@ -153,6 +154,32 @@ func (w *stfWorld) MaxBatchWithdrawals(_ uint32, height uint64, _ types.Hash, as
 		out[i] = w.caps[height][a]
 	}
 	return out, nil
+}
+
+// flakyCaps is the source the executor under test has. Now and then a
+// read fails, and a few times in a world three in a row do, which end
+// the run.
+type flakyCaps struct{ *stfWorld }
+
+func (f flakyCaps) fails() error {
+	if n := f.reads.Add(1); n%29 == 28 || n < 600 && n%181 > 177 {
+		return errors.New("the node is away")
+	}
+	return nil
+}
+
+func (f flakyCaps) MaxBatchWithdrawals(id uint32, height uint64, hash types.Hash, assets []codec.AssetID) ([]codec.U256, error) {
+	if err := f.fails(); err != nil {
+		return nil, err
+	}
+	return f.stfWorld.MaxBatchWithdrawals(id, height, hash, assets)
+}
+
+func (f flakyCaps) ProveCaps(id uint32, height uint64, hash types.Hash, assets []codec.AssetID) (ledger.CapRead, error) {
+	if err := f.fails(); err != nil {
+		return ledger.CapRead{}, err
+	}
+	return f.stfWorld.ProveCaps(id, height, hash, assets)
 }
 
 func (w *stfWorld) ProveCaps(_ uint32, height uint64, hash types.Hash, assets []codec.AssetID) (ledger.CapRead, error) {
@@ -604,7 +631,7 @@ func (r *worldRun) stop(kill bool) {
 	}
 	select {
 	case err := <-r.done:
-		if errors.Is(err, recovery.ErrHalted) || (!kill && err != nil) {
+		if errors.Is(err, recovery.ErrHalted) || (!kill && err != nil && !errors.Is(err, recovery.ErrSourceUnavailable)) {
 			r.w.t.Fatalf("Run: %v", err)
 		}
 	case <-time.After(20 * time.Second):
@@ -704,7 +731,7 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 	r.cfg = Config{
 		DomainID: 1, ExecutorID: types.Address{0x42}.String(), PillarName: "dev1", StoragePath: dir,
 		STFSpecHash: types.Hash{0xAA}, ConfirmationDepth: depth, MaxPendingBatches: uint64([]int{2, 5, 1000}[w.random.Intn(3)]),
-		Momenta: w, Assignments: w, Configs: w, Caps: w, Anchors: w, Cursor: w,
+		Momenta: w, Assignments: w, Configs: w, Caps: flakyCaps{w}, Anchors: w, Cursor: w,
 		Retry: recovery.RetryPolicy{SourceAttempts: 3, SourceInterval: time.Millisecond, AwaitDAAttempts: 1, AwaitDAInterval: time.Millisecond},
 	}
 	if binary != "" {
@@ -720,7 +747,7 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 				}
 			}
 			r.pid.Store(int64(sw.PID()))
-			return batch.NewSTF(sw, 1, w)
+			return batch.NewSTF(sw, 1, RetryCaps(flakyCaps{w}, r.cfg.Retry))
 		}
 	}
 	r.start()
@@ -730,7 +757,14 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 	check := func() {
 		select {
 		case err := <-r.done:
-			fail("Run ended: %v", err)
+			if errors.Is(err, recovery.ErrHalted) || !errors.Is(err, recovery.ErrSourceUnavailable) {
+				fail("Run ended: %v", err)
+			}
+			counts["L1 outages"]++
+			if r.plugin != nil {
+				_ = r.plugin.Close()
+			}
+			r.start()
 		default:
 		}
 	}

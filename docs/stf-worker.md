@@ -9,7 +9,7 @@ To use it, set `workers[].stfWorkerBinary` to the path of `zeno-wasm-worker`. A 
 | Part | Without an STF worker | With one |
 |---|---|---|
 | Executing an input | `plugins/wasm` in the domain worker | `internal/stfworker` sends it to the child process. `internal/batch/stf.go` checks the answer against the receipt and the bundle it builds from it |
-| Withdrawal caps | amounts, at the momentum of the receive | the momentum's header and a proof per asset, at the momentum of the send, as SPEC § 21.9 asks. The supervisor reads them (`CapProofRequest`), and the STF worker checks them |
+| Withdrawal caps | amounts, at the momentum of the receive | the momentum's header and a proof per asset, at the momentum of the send, as SPEC § 21.9 asks. The supervisor reads them (`CapProofRequest`), and the STF worker checks them. A read that fails is tried again while the STF worker waits, since a new start repeats every read since the durable root |
 | State | in memory, a snapshot per commit | `state/`, which only the STF worker opens |
 | Restart | loads the cursor's snapshot | the STF worker is at its last durable root. The domain worker applies the batches after it again, up to the cursor |
 | Following another member's batch | puts the records of its own batches together anew | applies the inputs again, because the STF worker has a root only where a batch ended |

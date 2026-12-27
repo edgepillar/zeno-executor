@@ -941,10 +941,7 @@ func (l *loop) recut(k uint64, entries []*definition.BatchEntry) error {
 		}
 		b, err := l.driver.Assemble(id, recs)
 		if err != nil {
-			if errors.Is(err, batch.ErrStore) || errors.Is(err, stfworker.ErrGone) {
-				return err
-			}
-			return halt(err)
+			return applyErr(err)
 		}
 		if err := settlement.EntryMatches(e, b.Commitment); err != nil {
 			return l.misaligned(id, err)
@@ -967,20 +964,14 @@ func (l *loop) recut(k uint64, entries []*definition.BatchEntry) error {
 			}
 			b, err := l.driver.Assemble(id, set)
 			if err != nil {
-				if errors.Is(err, batch.ErrStore) || errors.Is(err, stfworker.ErrGone) {
-					return err
-				}
-				return halt(err)
+				return applyErr(err)
 			}
 			out = append(out, built{c: b.Commitment, fees: b.Fees})
 			id++
 		}
 	}
 	if err := l.driver.Resume(id, open); err != nil {
-		if errors.Is(err, stfworker.ErrGone) {
-			return err
-		}
-		return halt(err)
+		return applyErr(err)
 	}
 
 	if k < l.pos.NextBatchID {
