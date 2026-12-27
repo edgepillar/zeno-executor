@@ -743,6 +743,15 @@ func buildBinaries(t *testing.T, dir string) (executorBin, workerBin, gatewayBin
 	return filepath.Join(bin, "executor"), filepath.Join(bin, "worker-wasm"), filepath.Join(bin, "gateway")
 }
 
+// simulatorOf is the binary the gateways simulate with: the STF worker
+// STF_WORKER names, which has a simulate mode too, or workerBin.
+func simulatorOf(workerBin string) string {
+	if stf := os.Getenv("STF_WORKER"); stf != "" {
+		return stf
+	}
+	return workerBin
+}
+
 // writeConfig writes the key and configuration of the executor at
 // address, a member of pillar, under dir.
 func writeConfig(t *testing.T, dir, workerBin, seed string, address types.Address, pillar string) (configPath, storagePath string) {
@@ -752,6 +761,15 @@ func writeConfig(t *testing.T, dir, workerBin, seed string, address types.Addres
 		t.Fatalf("write the key: %v", err)
 	}
 	storagePath = filepath.Join(dir, "storage")
+	worker := map[string]any{
+		"domainId":    domainID,
+		"stfSpecHash": stfSpecHash.String(),
+		"memoryLimit": 1073741824,
+		"cpuLimit":    1.0,
+	}
+	if stf := os.Getenv("STF_WORKER"); stf != "" {
+		worker["stfWorkerBinary"] = stf
+	}
 	cfg := map[string]any{
 		"executorAddress":     address.String(),
 		"networkName":         "devnet",
@@ -763,14 +781,7 @@ func writeConfig(t *testing.T, dir, workerBin, seed string, address types.Addres
 		"workerBinaries":      map[string]any{"0": workerBin},
 
 		"allowUnisolatedWorkers": true,
-		"workers": []any{
-			map[string]any{
-				"domainId":    domainID,
-				"stfSpecHash": stfSpecHash.String(),
-				"memoryLimit": 1073741824,
-				"cpuLimit":    1.0,
-			},
-		},
+		"workers":                []any{worker},
 	}
 	b, err := json.Marshal(cfg)
 	if err != nil {

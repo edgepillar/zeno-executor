@@ -201,7 +201,7 @@ func (noAnchor) FinalizedAnchor(uint32) (recovery.Anchor, bool, error) {
 
 func validConfig(t *testing.T, src testSource) Config {
 	t.Helper()
-	return Config{
+	cfg := Config{
 		DomainID:          1,
 		ExecutorID:        types.Address{0x42}.String(),
 		PillarName:        "dev1",
@@ -217,6 +217,8 @@ func validConfig(t *testing.T, src testSource) Config {
 		Cursor:            &fakeCursor{},
 		Retry:             recovery.RetryPolicy{SourceAttempts: 2, SourceInterval: time.Millisecond, AwaitDAAttempts: 1, AwaitDAInterval: time.Millisecond},
 	}
+	stfFromEnv(&cfg)
+	return cfg
 }
 
 // runUntil runs the runtime until done reports true, then cancels and returns Run's error.
@@ -303,6 +305,7 @@ func TestBatchRecordCarriesInputFees(t *testing.T) {
 }
 
 func TestConfigValidation(t *testing.T) {
+	needsGoSTF(t)
 	src := &chainSource{}
 	cases := map[string]func(*Config){
 		"empty executor id":        func(c *Config) { c.ExecutorID = "" },
@@ -367,6 +370,7 @@ func (d recordingDomain) DecodeInput(ctx domain.InputContext, payload []byte) (d
 }
 
 func TestRunAcrossARuntimeConfigChange(t *testing.T) {
+	needsGoSTF(t)
 	phase1, raised := codec.Phase1RuntimeConfig(), codec.Phase1RuntimeConfig()
 	raised.MaxCallPayload = 8193
 	chain := buildShape(1, 10, zeroSalt, func(h uint64) int {
@@ -411,6 +415,7 @@ func TestRunAcrossARuntimeConfigChange(t *testing.T) {
 }
 
 func TestRunCommitsAndRecovers(t *testing.T) {
+	needsGoSTF(t)
 	src := &chainSource{frontier: 12, moms: buildChain(t, 10, 0)}
 	cfg := validConfig(t, src)
 
@@ -586,6 +591,7 @@ func (c *countingCaps) MaxBatchWithdrawals(uint32, uint64, types.Hash, []codec.A
 }
 
 func TestCapErrorMapping(t *testing.T) {
+	needsGoSTF(t)
 	run := func(t *testing.T, caps *countingCaps) error {
 		t.Helper()
 		src := &chainSource{}
@@ -1623,6 +1629,7 @@ func (g *gateDomain) Apply(a domain.StateAccess, in domain.Input) (domain.Effect
 // TestCommitIntervalWithOneMomentumPerRead runs against a source that never drains and returns
 // one momentum per read, so the follower's buffer empties at every momentum boundary.
 func TestCommitIntervalWithOneMomentumPerRead(t *testing.T) {
+	needsGoSTF(t)
 	commitIntervalBoundsUncommitted(t, streamSource{perRead: 1})
 }
 
@@ -1630,6 +1637,7 @@ func TestCommitIntervalWithOneMomentumPerRead(t *testing.T) {
 // ranged read in full, as znnd does up to its 1024-momentum cap. The follower buffers a whole
 // read, so a commit boundary exists only where a read ends.
 func TestCommitIntervalWithFullRangedReads(t *testing.T) {
+	needsGoSTF(t)
 	commitIntervalBoundsUncommitted(t, streamSource{})
 }
 
@@ -1740,6 +1748,7 @@ func (p *pausingSource) FrontierHeight() (uint64, error) {
 // carried input has been emitted and belongs to no built batch. Committing there would resume
 // past it.
 func TestCommitWaitsForCarriedInput(t *testing.T) {
+	needsGoSTF(t)
 	chain := buildChain(t, 6, 0)
 	_, refPos, refInputs := reference(t, chain, 8)
 
@@ -2012,6 +2021,7 @@ func requireHandOff(t *testing.T, c codec.BatchCommitment, ws []batch.Withdrawal
 // function for committed and recovered batches, and that a damaged
 // bundle halts Run naming its batch.
 func TestWithdrawalsRebuiltOnCommitAndRecover(t *testing.T) {
+	needsGoSTF(t)
 	src := &chainSource{}
 	cfg := validConfig(t, src)
 	layout := layoutOf(t, cfg)
@@ -2110,6 +2120,7 @@ func TestWithdrawalsMissingBundleHalts(t *testing.T) {
 // bundle the file system fails to read ends Run unhalted, and that a
 // later run reads it again once it is readable.
 func TestWithdrawalsBundleReadFailureIsTransient(t *testing.T) {
+	needsGoSTF(t)
 	if os.Geteuid() == 0 {
 		t.Skip("file modes do not restrict the root user")
 	}

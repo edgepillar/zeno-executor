@@ -255,7 +255,7 @@ func (d *devnet) followPhase(p1 *runner, remote *gatewayProc, executorBin, worke
 		return true, "", nil
 	})
 	p2.local = d.startGateway("gateway-local-dev2", gatewayBin, writeGatewayConfig(t, d.dir, "gateway-local-dev2", map[string]any{
-		"domainId": domainID, "source": "LOCAL", "executorStoragePath": p2.storage, "workerBinary": workerBin,
+		"domainId": domainID, "source": "LOCAL", "executorStoragePath": p2.storage, "workerBinary": simulatorOf(workerBin),
 	}))
 	d.waitHeadOK(p2.local, momenta(5))
 

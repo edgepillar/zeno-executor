@@ -211,6 +211,7 @@ func TestFollowAfterRestartPastFinalizedForeignBatchesBelowTheAnchor(t *testing.
 // to 4, one momentum each, which Settlement accepted as built. Under
 // an anchor at batch 3, boot deletes records 0, 1 and 2.
 func TestBootPrunesRecordsSettlementAcceptedAsBuilt(t *testing.T) {
+	needsGoSTF(t) // records stay until the STF worker is past them
 	src := &chainSource{}
 	cfg := validConfig(t, src)
 	cur := &fakeCursor{}

@@ -66,7 +66,7 @@ func TestSubmissionOnDevnet(t *testing.T) {
 
 	e2 := d.startExecutor("executor-2", executorBin, configPath)
 	local := d.startGateway("gateway-local", gatewayBin, writeGatewayConfig(t, d.dir, "gateway-local", map[string]any{
-		"domainId": domainID, "source": "LOCAL", "executorStoragePath": storage, "workerBinary": workerBin,
+		"domainId": domainID, "source": "LOCAL", "executorStoragePath": storage, "workerBinary": simulatorOf(workerBin),
 	}))
 	d.waitFor("batch 0 outcome", momenta(20), func() (bool, string, error) {
 		log := sendLog(t, storage)
@@ -205,7 +205,7 @@ func TestSubmissionOnDevnet(t *testing.T) {
 	d.waitReceipt(local, call, "finalized", "VALIDATION_FAILED", momenta(withdrawalDelay+confirmationDepth+10))
 	d.waitHeadOK(local, momenta(5))
 	remote := d.startGateway("gateway-remote", gatewayBin, writeGatewayConfig(t, d.dir, "gateway-remote", map[string]any{
-		"domainId": domainID, "source": "REMOTE", "upstreams": []string{local.url}, "workerBinary": workerBin,
+		"domainId": domainID, "source": "REMOTE", "upstreams": []string{local.url}, "workerBinary": simulatorOf(workerBin),
 	}))
 	t.Logf("phase 5: withdrawals, and a batch sent beside a withdrawal send across a restart")
 	e5 := d.withdrawalPhase(storage, last, executorBin, configPath, e4)

@@ -27,6 +27,7 @@ A devnet executor is built with `go build -tags devnet -o <dir>/ ./cmd/...`, so 
 | `workers` | array | Required, non-empty; one entry per domain. |
 | `workers[].domainId` | integer | Unique within the file; also sets the worker's uid (`10000 + domainId`) when uids are separated. |
 | `workers[].stfSpecHash` | 32-byte hex hash | Required. |
+| `workers[].stfWorkerBinary` | absolute path | Optional, and only in this branch. The domain worker starts this program and lets it execute the inputs and hold the state, in the place of the Go STF. See [stf-worker.md](stf-worker.md). |
 | `workers[].memoryLimit` | integer, bytes | Required, positive; sets the worker's `GOMEMLIMIT` (90% of this value) and, where enforced, its cgroup `memory.max`. |
 | `workers[].cpuLimit` | number, CPUs | Required, 0.01 to 1024; sets the worker's cgroup `cpu.max` where enforced. |
 
