@@ -817,6 +817,14 @@ func (d *devnet) startExecutor(name, bin, configPath string) *executor {
 		close(e.exited)
 	}()
 	d.t.Cleanup(func() {
+		if stf := os.Getenv("STF_WORKER"); stf != "" && !d.t.Failed() {
+			// Without this the test would pass on the Go STF as well.
+			starts := logCount(logPath, "STF worker zeno-wasm-worker ")
+			if starts == 0 {
+				d.t.Errorf("%s never started the STF worker %s", name, stf)
+			}
+			d.t.Logf("%s started the STF worker %d times", name, starts)
+		}
 		select {
 		case <-e.exited:
 			return
