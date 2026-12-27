@@ -637,6 +637,9 @@ func TestSTFWorlds(t *testing.T) {
 		}
 	}
 	t.Logf("%d worlds: %v", worlds, counts)
+	if binary != "" && worlds >= 20 && counts["anchors seen at a start"] == 0 {
+		t.Fatal("the durable root never moved: every start applied everything again")
+	}
 }
 
 // differs is the first record on disk that is not its accepted batch, or
