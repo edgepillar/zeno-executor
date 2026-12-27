@@ -44,7 +44,8 @@ func openEmptyStore() *state.Store { return state.OpenEmpty() }
 func onSTF() bool { return os.Getenv("STF_WORKER") != "" }
 
 // needsGoSTF skips a test that looks at what the Go domain it registers
-// was called with, or at the snapshots only the Go STF has.
+// was called with, at the snapshots only the Go STF has, or at the exact
+// reads of the source.
 func needsGoSTF(t *testing.T) {
 	t.Helper()
 	if onSTF() {

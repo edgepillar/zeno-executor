@@ -477,6 +477,7 @@ func TestAlignedResyncCommitsAtEachMomentumEnd(t *testing.T) {
 }
 
 func TestAlignedResyncResumesFromItsLastCommit(t *testing.T) {
+	needsGoSTF(t) // an STF worker catches up from its durable root
 	lowerCommitInterval(t, 8)
 	nat := naturalEvenOdd(t)
 	chain := evenOddChain()

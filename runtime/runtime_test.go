@@ -1549,6 +1549,7 @@ func TestSourceRetryBudget(t *testing.T) {
 	})
 
 	t.Run("a success resets the budget", func(t *testing.T) {
+		needsGoSTF(t) // the source counts reads, and an STF worker takes one more
 		t.Parallel()
 		cfg, _ := newRun(2, interval, func(n int) error {
 			if n%2 == 1 {
