@@ -176,6 +176,8 @@ type fakeSupervisor struct {
 	done   chan struct{}
 }
 
+func newFakeAnchor() ipc.Message { return ipc.Anchor{Found: false} }
+
 func newFake(t *testing.T, conn net.Conn, cfg ipc.WorkerConfig, chain []*nom.DetailedMomentum, frontier func(recovery.Position, bool) uint64) *fakeSupervisor {
 	t.Helper()
 	layout, err := recovery.NewLayout(cfg.StoragePath, cfg.DomainID)
@@ -184,7 +186,7 @@ func newFake(t *testing.T, conn net.Conn, cfg ipc.WorkerConfig, chain []*nom.Det
 	}
 	return &fakeSupervisor{
 		t: t, conn: conn, cfg: cfg, chain: chain, frontier: frontier,
-		anchor: func() ipc.Message { return ipc.Anchor{Found: false} },
+		anchor: newFakeAnchor,
 		layout: layout, done: make(chan struct{}),
 	}
 }
