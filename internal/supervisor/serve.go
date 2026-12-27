@@ -115,6 +115,8 @@ type Sources struct {
 	Assignments ledger.AssignmentSource
 	// Caps is required once a worker sends a CapRequest.
 	Caps ledger.CapSource
+	// CapProofs is required once a worker sends a CapProofRequest.
+	CapProofs ledger.CapProver
 	// Records is required once a worker sends a RuntimeConfigRequest.
 	Records RecordSource
 	Ready   func(ctx context.Context) bool // nil: Run starts workers without waiting
@@ -313,7 +315,7 @@ func serve(conn io.ReadWriter, w WorkerConfig, executor types.Address, src Sourc
 		}
 
 		switch m.(type) {
-		case ipc.FrontierRequest, ipc.AnchorRequest, ipc.AssignmentRequest, ipc.CapRequest, ipc.MomentaRequest, ipc.CursorRequest, ipc.AcceptedRequest, ipc.RuntimeConfigRequest:
+		case ipc.FrontierRequest, ipc.AnchorRequest, ipc.AssignmentRequest, ipc.CapRequest, ipc.CapProofRequest, ipc.MomentaRequest, ipc.CursorRequest, ipc.AcceptedRequest, ipc.RuntimeConfigRequest:
 			waitRequest(st)
 			if err := settleOwed(src, st); err != nil {
 				return err
@@ -359,6 +361,11 @@ func serve(conn io.ReadWriter, w WorkerConfig, executor types.Address, src Sourc
 
 		case ipc.CapRequest:
 			if !serveCap(rc, v, w, src) {
+				return nil
+			}
+
+		case ipc.CapProofRequest:
+			if !serveCapProofs(rc, v, w, src) {
 				return nil
 			}
 
@@ -551,6 +558,15 @@ func serveCap(conn io.ReadWriter, v ipc.CapRequest, w WorkerConfig, src Sources)
 		return ipc.WriteMessage(conn, sourceError(err)) == nil
 	}
 	return ipc.WriteMessage(conn, ipc.Cap{Amounts: amounts}) == nil
+}
+
+// serveCapProofs is serveCap for a CapProofRequest.
+func serveCapProofs(conn io.ReadWriter, v ipc.CapProofRequest, w WorkerConfig, src Sources) bool {
+	read, err := src.CapProofs.ProveCaps(w.DomainID, v.Height, v.Hash, v.Assets)
+	if err != nil {
+		return ipc.WriteMessage(conn, sourceError(err)) == nil
+	}
+	return ipc.WriteMessage(conn, ipc.CapProofs{Read: read}) == nil
 }
 
 // serveMomenta answers a MomentaRequest. It reads at most v.Count momenta, starting at

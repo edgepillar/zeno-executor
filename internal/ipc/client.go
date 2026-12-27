@@ -366,6 +366,38 @@ func (c *Client) MaxBatchWithdrawals(domainID uint32, height uint64, hash types.
 	}
 }
 
+// ProveCaps implements ledger.CapProver with one CapProofRequest. What
+// it refuses to send, and how it fails, is MaxBatchWithdrawals'.
+func (c *Client) ProveCaps(domainID uint32, height uint64, hash types.Hash, assets []codec.AssetID) (ledger.CapRead, error) {
+	if c.broken != nil {
+		return ledger.CapRead{}, c.broken
+	}
+	if !c.haveDomainID || domainID != c.domainID {
+		return ledger.CapRead{}, fmt.Errorf("ipc: domainId %d is not this worker's configured domain", domainID)
+	}
+	if height < 1 {
+		return ledger.CapRead{}, errors.New("ipc: cap height must be at least 1")
+	}
+	if err := c.send(CapProofRequest{Height: height, Hash: hash, Assets: assets}); err != nil {
+		return ledger.CapRead{}, err
+	}
+	m, err := c.recv()
+	if err != nil {
+		return ledger.CapRead{}, err
+	}
+	switch v := m.(type) {
+	case CapProofs:
+		if len(v.Read.Caps) != len(assets) {
+			return ledger.CapRead{}, c.fail(fmt.Errorf("ipc: cap reply carries %d caps for %d assets", len(v.Read.Caps), len(assets)))
+		}
+		return v.Read, nil
+	case SourceError:
+		return ledger.CapRead{}, sourceErr(v)
+	default:
+		return ledger.CapRead{}, c.fail(fmt.Errorf("ipc: unexpected reply %T to a cap proof request", m))
+	}
+}
+
 // ReportRecovered implements runtime.Config.OnRecover: it writes Retract{FromBatchID:
 // nextBatchID}, then for each commitment, in order, a Recovered frame,
 // one Withdrawal frame per entry withdrawals returns for it, and

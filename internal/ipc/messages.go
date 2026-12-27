@@ -34,6 +34,7 @@ const (
 	TypeCursor               Type = 0x09 // S→W
 	TypeAccepted             Type = 0x0A // S→W
 	TypeRuntimeConfigs       Type = 0x0B // S→W
+	TypeCapProofs            Type = 0x0C // S→W
 	TypeFrontierRequest      Type = 0x81 // W→S
 	TypeMomentaRequest       Type = 0x82 // W→S
 	TypeAnchorRequest        Type = 0x83 // W→S
@@ -48,10 +49,11 @@ const (
 	TypeWithdrawalsEnd       Type = 0x8C // W→S
 	TypeProgress             Type = 0x8D // W→S
 	TypeRuntimeConfigRequest Type = 0x8E // W→S
+	TypeCapProofRequest      Type = 0x8F // W→S
 )
 
-// Side names the sender of a frame. Supervisor sends 0x01-0x0B and is
-// read with MaxFrame; Worker sends 0x81-0x8E and is read with
+// Side names the sender of a frame. Supervisor sends 0x01-0x0C and is
+// read with MaxFrame; Worker sends 0x81-0x8F and is read with
 // MaxWorkerFrame.
 type Side uint8
 
@@ -97,7 +99,7 @@ const (
 	burnMessageLen = 113
 )
 
-// Message is implemented by exactly the twenty-five types below, all
+// Message is implemented by exactly the twenty-seven types below, all
 // with value receivers.
 type Message interface{ Type() Type }
 
@@ -112,6 +114,9 @@ type WorkerConfig struct {
 	GenesisStateRoot  types.Hash
 	RollbackReorg     []types.Hash
 	PillarName        string
+	// STFWorkerBinary is the executable of the STF worker the domain
+	// worker starts. Empty runs the Go STF.
+	STFWorkerBinary string
 }
 
 func (WorkerConfig) Type() Type { return TypeConfig }
@@ -149,6 +154,16 @@ type Cap struct{ Amounts []codec.U256 }
 
 func (CapRequest) Type() Type { return TypeCapRequest }
 func (Cap) Type() Type        { return TypeCap }
+
+// CapProofRequest asks for what CapRequest does, with the proofs an STF
+// worker checks. (Height, Hash) is the momentum an input's record names.
+type CapProofRequest CapRequest
+
+// CapProofs carries one cap per requested asset, in request order.
+type CapProofs struct{ Read ledger.CapRead }
+
+func (CapProofRequest) Type() Type { return TypeCapProofRequest }
+func (CapProofs) Type() Type       { return TypeCapProofs }
 
 // CursorRequest asks for Settlement's nextBatchId for the worker's domain.
 type CursorRequest struct{}
@@ -356,9 +371,9 @@ func (r *preader) end() error {
 
 func sideOfType(t Type) (Side, bool) {
 	switch t {
-	case TypeConfig, TypeFrontier, TypeMomentum, TypeRangeEnd, TypeAnchor, TypeSourceError, TypeAssignment, TypeCap, TypeCursor, TypeAccepted, TypeRuntimeConfigs:
+	case TypeConfig, TypeFrontier, TypeMomentum, TypeRangeEnd, TypeAnchor, TypeSourceError, TypeAssignment, TypeCap, TypeCursor, TypeAccepted, TypeRuntimeConfigs, TypeCapProofs:
 		return Supervisor, true
-	case TypeFrontierRequest, TypeMomentaRequest, TypeAnchorRequest, TypeCommitted, TypeAssignmentRequest, TypeCapRequest, TypeRetract, TypeRecovered, TypeCursorRequest, TypeAcceptedRequest, TypeWithdrawal, TypeWithdrawalsEnd, TypeProgress, TypeRuntimeConfigRequest:
+	case TypeFrontierRequest, TypeMomentaRequest, TypeAnchorRequest, TypeCommitted, TypeAssignmentRequest, TypeCapRequest, TypeRetract, TypeRecovered, TypeCursorRequest, TypeAcceptedRequest, TypeWithdrawal, TypeWithdrawalsEnd, TypeProgress, TypeRuntimeConfigRequest, TypeCapProofRequest:
 		return Worker, true
 	default:
 		return 0, false
@@ -418,6 +433,10 @@ func Encode(m Message) ([]byte, error) {
 		payload, err = encodeCapRequest(v)
 	case Cap:
 		payload, err = encodeCap(v)
+	case CapProofRequest:
+		payload, err = encodeCapRequest(CapRequest(v))
+	case CapProofs:
+		payload, err = encodeCapProofs(v)
 	case CursorRequest:
 		payload = nil
 	case Cursor:
@@ -518,6 +537,14 @@ func decodePayload(t Type, payload []byte) (Message, error) {
 		return decodeCapRequest(payload)
 	case TypeCap:
 		return decodeCap(payload)
+	case TypeCapProofRequest:
+		m, err := decodeCapRequest(payload)
+		if err != nil {
+			return nil, err
+		}
+		return CapProofRequest(m.(CapRequest)), nil
+	case TypeCapProofs:
+		return decodeCapProofs(payload)
 	case TypeCursorRequest:
 		return decodeCursorRequest(payload)
 	case TypeCursor:
@@ -550,6 +577,9 @@ func encodeConfig(c WorkerConfig) ([]byte, error) {
 	if len(c.PillarName) > constants.PillarNameLengthMax {
 		return nil, fmt.Errorf("pillarName exceeds %d bytes", constants.PillarNameLengthMax)
 	}
+	if len(c.STFWorkerBinary) > maxStoragePathLen {
+		return nil, fmt.Errorf("stfWorkerBinary exceeds %d bytes", maxStoragePathLen)
+	}
 	w := &pwriter{}
 	w.u32(c.DomainID)
 	w.raw(c.ExecutorAddress[:])
@@ -564,6 +594,7 @@ func encodeConfig(c WorkerConfig) ([]byte, error) {
 		w.raw(h[:])
 	}
 	w.str16(c.PillarName)
+	w.str16(c.STFWorkerBinary)
 	return w.buf, nil
 }
 
@@ -619,6 +650,10 @@ func decodeConfig(p []byte) (Message, error) {
 	if err != nil {
 		return nil, err
 	}
+	stfWorker, err := r.str16(maxStoragePathLen)
+	if err != nil {
+		return nil, err
+	}
 	if err := r.end(); err != nil {
 		return nil, err
 	}
@@ -631,6 +666,7 @@ func decodeConfig(p []byte) (Message, error) {
 	c.StoragePath = storage
 	c.MaxPendingBatches = maxPending
 	c.PillarName = pillar
+	c.STFWorkerBinary = stfWorker
 	return c, nil
 }
 
@@ -990,6 +1026,36 @@ func decodeCap(p []byte) (Message, error) {
 		copy(m.Amounts[i][:], b)
 	}
 	return m, nil
+}
+
+// --- CapProofs ---
+
+func encodeCapProofs(m CapProofs) ([]byte, error) {
+	if n := len(m.Read.Caps); n < 1 || n > codec.MaxAssetsPerBatch {
+		return nil, fmt.Errorf("%d caps outside [1, %d]", n, codec.MaxAssetsPerBatch)
+	}
+	for _, c := range m.Read.Caps {
+		if c.Value != nil && len(c.Value) != 32 {
+			return nil, fmt.Errorf("a cap of %d bytes", len(c.Value))
+		}
+	}
+	return append([]byte{uint8(len(m.Read.Caps))}, m.Read.Encode()...), nil
+}
+
+func decodeCapProofs(p []byte) (Message, error) {
+	r := newPReader(p)
+	n, err := r.u8()
+	if err != nil {
+		return nil, err
+	}
+	if n < 1 || n > codec.MaxAssetsPerBatch {
+		return nil, errPayload
+	}
+	read, err := ledger.DecodeCapRead(p[1:], int(n))
+	if err != nil {
+		return nil, errPayload
+	}
+	return CapProofs{Read: read}, nil
 }
 
 // --- Assignment ---

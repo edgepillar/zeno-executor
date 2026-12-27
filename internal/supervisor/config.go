@@ -94,6 +94,9 @@ type WorkerConfig struct {
 	STFSpecHash types.Hash `json:"stfSpecHash"`
 	MemoryLimit int64      `json:"memoryLimit"` // bytes
 	CPULimit    float64    `json:"cpuLimit"`    // CPUs
+	// STFWorkerBinary is the absolute path of the STF worker the domain
+	// worker starts. Without it the domain runs the Go STF.
+	STFWorkerBinary string `json:"stfWorkerBinary,omitempty"`
 }
 
 // LoadConfig reads, strictly decodes and validates the configuration at path. Every error,
@@ -211,6 +214,9 @@ func LoadConfig(path string) (Config, error) {
 		if w.CPULimit < cpuLimitMin || w.CPULimit > cpuLimitMax {
 			return Config{}, fmt.Errorf("%w: workers[%d].cpuLimit %v is outside [%v, %v]", ErrConfig, i, w.CPULimit, cpuLimitMin, cpuLimitMax)
 		}
+		if w.STFWorkerBinary != "" && !filepath.IsAbs(w.STFWorkerBinary) {
+			return Config{}, fmt.Errorf("%w: workers[%d].stfWorkerBinary %q is not an absolute path", ErrConfig, i, w.STFWorkerBinary)
+		}
 	}
 
 	// Every worker's channel Config frame must fit the wire caps (internal/ipc/messages.go:44-46),
@@ -239,5 +245,6 @@ func (c Config) workerConfig(w WorkerConfig) ipc.WorkerConfig {
 		StoragePath:       c.StoragePath,
 		MaxPendingBatches: c.MaxPendingBatches,
 		PillarName:        c.PillarName,
+		STFWorkerBinary:   w.STFWorkerBinary,
 	}
 }

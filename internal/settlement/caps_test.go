@@ -4,7 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zenon-network/go-zenon/common/trie"
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
 	"github.com/Zeno-L2/zeno-executor/internal/znnd/znndtest"
@@ -87,4 +89,44 @@ func TestMaxBatchWithdrawalReorgMidRead(t *testing.T) {
 	if !strings.Contains(err.Error(), "changed during the read") {
 		t.Fatalf("error %q lacks %q", err, "changed during the read")
 	}
+}
+
+func TestProveCaps(t *testing.T) {
+	fx := znndtest.Load(t)
+	h := fx.ReadHeight
+	hash := hashOf(t, fx, h)
+	assets := []codec.AssetID{codec.AssetID(fx.AssetID), codec.AssetID(fx.UnconfiguredAssetID)}
+
+	_, r := newAssignmentReader(t, fx)
+	read, err := r.ProveCaps(fx.DomainID, h, hash, assets)
+	if err != nil {
+		t.Fatalf("ProveCaps: %v", err)
+	}
+	if got := read.Header.ComputeHash(); got != hash {
+		t.Fatalf("the header hashes to %s, not the momentum's %s", got, hash)
+	}
+	amounts, err := read.Amounts()
+	if err != nil || amounts[0] != wantCap(t, fx) || read.Caps[1].Value != nil {
+		t.Fatalf("caps = %x, %v; want %x and an absent one", amounts, err, wantCap(t, fx))
+	}
+	for i, asset := range assets {
+		raw := append(append(append([]byte{0x03}, types.SettlementContract.Bytes()...), 0x04), definition.AssetConfigKey(fx.DomainID, types.Hash(asset))...)
+		path, c := trie.Path(types.NewHash(raw)), read.Caps[i]
+		var ok bool
+		if c.Value != nil {
+			ok, err = trie.VerifyProofByPath(read.Header.StateRoot, path, c.Value, c.Proof)
+		} else {
+			ok, err = trie.VerifyAbsenceByPath(read.Header.StateRoot, path, c.Proof)
+		}
+		if err != nil || !ok {
+			t.Fatalf("the proof of asset %d does not verify against the header: %v", i, err)
+		}
+	}
+
+	_, err = r.ProveCaps(fx.DomainID, h, types.Hash{0x01}, assets)
+	mustPlain(t, "hash mismatch", err)
+	srv, r := newAssignmentReader(t, fx)
+	srv.TamperProof(func(p *znndtest.Proof) { p.Root[0] ^= 0x01 })
+	_, err = r.ProveCaps(fx.DomainID, h, hash, assets)
+	mustHalt(t, "bad proof", err)
 }

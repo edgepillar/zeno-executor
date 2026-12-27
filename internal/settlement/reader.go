@@ -154,16 +154,26 @@ func (v *View) read(key []byte) ([]byte, error) {
 // readAt returns the proven value stored under key in contract's storage, or nil when the key
 // is proven absent.
 func (v *View) readAt(contract types.Address, key []byte) ([]byte, error) {
+	p, err := v.proveAt(contract, key)
+	if err != nil || len(p.Value) == 0 {
+		return nil, err
+	}
+	return p.Value, nil
+}
+
+// proveAt is readAt with the proof, which it has verified. An empty
+// Value is proven absent.
+func (v *View) proveAt(contract types.Address, key []byte) (znnd.Proof, error) {
 	raw := append(append(append([]byte{0x03}, contract.Bytes()...), 0x04), key...)
 	p, err := v.c.Proof(v.Height, raw)
 	if err != nil {
 		if strings.Contains(err.Error(), nodeNoVersion) {
-			return nil, fmt.Errorf("settlement: proof at height %d: %w: %w", v.Height, ErrStateNotRetained, err)
+			return znnd.Proof{}, fmt.Errorf("settlement: proof at height %d: %w: %w", v.Height, ErrStateNotRetained, err)
 		}
-		return nil, err
+		return znnd.Proof{}, err
 	}
 	if p.Root != v.root {
-		return nil, v.guard(halted(v.Height, "proof root %s differs from the header state root %s", p.Root, v.root))
+		return znnd.Proof{}, v.guard(halted(v.Height, "proof root %s differs from the header state root %s", p.Root, v.root))
 	}
 	path := trie.Path(types.NewHash(raw))
 	var ok bool
@@ -173,15 +183,12 @@ func (v *View) readAt(contract types.Address, key []byte) ([]byte, error) {
 		ok, err = trie.VerifyProofByPath(v.root, path, p.Value, p.Proof)
 	}
 	if err != nil {
-		return nil, v.guard(halted(v.Height, "proof verification failed: %v", err))
+		return znnd.Proof{}, v.guard(halted(v.Height, "proof verification failed: %v", err))
 	}
 	if !ok {
-		return nil, v.guard(halted(v.Height, "proof does not verify against the header state root"))
+		return znnd.Proof{}, v.guard(halted(v.Height, "proof does not verify against the header state root"))
 	}
-	if len(p.Value) == 0 {
-		return nil, nil
-	}
-	return p.Value, nil
+	return p, nil
 }
 
 // guard returns err unchanged unless it wraps recovery.ErrHalted and
