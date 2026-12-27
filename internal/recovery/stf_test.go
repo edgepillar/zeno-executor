@@ -103,18 +103,27 @@ func TestNextAnchor(t *testing.T) {
 		name         string
 		at           Position
 		height, next uint64
+		since        uint64 // the height at which the batches below next were accepted
 		want         uint64 // the height of the position, 0 for none
 	}{
-		{"deep and accepted", Position{}, 9, 4, 5},
-		{"one batch is not accepted", Position{}, 9, 3, 3},
-		{"not deep enough", Position{}, 8, 4, 3},
-		{"nothing is deep enough", Position{}, 4, 4, 0},
-		{"nothing is accepted", Position{}, 9, 0, 0},
-		{"there already", stfPosition(5, 4), 9, 5, 0},
-		{"never back", stfPosition(5, 4), 9, 2, 0},
+		{"deep and accepted", Position{}, 9, 4, 5, 5},
+		{"one batch is not accepted", Position{}, 9, 3, 5, 3},
+		{"not deep enough", Position{}, 8, 4, 3, 3},
+		{"nothing is deep enough", Position{}, 4, 4, 1, 0},
+		{"nothing is accepted", Position{}, 9, 0, 0, 0},
+		{"accepted above the newest deep position", Position{}, 12, 4, 6, 0},
+		{"accepted at the newest deep position", Position{}, 12, 4, 5, 5},
+		{"there already", stfPosition(5, 4), 9, 5, 5, 0},
+		{"never back", stfPosition(5, 4), 9, 2, 5, 0},
 	} {
 		s := &STF{at: tc.at}
-		to, ok, err := s.NextAnchor(cfg, stfPosition(tc.height, 9), tc.next)
+		accepted := func(height uint64) uint64 {
+			if height < tc.since {
+				return 0
+			}
+			return tc.next
+		}
+		to, ok, err := s.NextAnchor(cfg, stfPosition(tc.height, 9), accepted)
 		if err != nil || ok != (tc.want != 0) || ok && to.MomentumHeight != tc.want {
 			t.Errorf("%s: NextAnchor = %+v, %v, %v, want height %d", tc.name, to, ok, err, tc.want)
 		}

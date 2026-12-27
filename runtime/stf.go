@@ -50,29 +50,29 @@ func (l *loop) matched(id uint64) {
 	l.viewed[id] = l.view
 }
 
-// acceptStep moves the STF worker's anchor to the newest batch that is
-// committed here, accepted by Settlement as this executor has it, and
-// old enough that no rollback goes below it. The batch's own inputs must
-// be that old, which NextAnchor sees to, and so must its acceptance: the
-// reorg an operator rolls back from can take that back too, and another
-// batch be accepted in its place.
+// acceptStep moves the STF worker's anchor to the newest position whose
+// batches are committed here and accepted by Settlement as this executor
+// has them, and that no rollback goes below (recovery.STF.NextAnchor).
 func (l *loop) acceptStep() error {
 	stf := l.stf
 	if stf == nil || stf.Busy() {
 		return nil
 	}
-	next := min(l.checked, l.pos.NextBatchID)
-	for next > 0 {
-		if at, ok := l.viewed[next-1]; ok && at+l.cfg.ConfirmationDepth <= l.pos.MomentumHeight {
-			break
-		}
-		next--
-	}
-	key := acceptKey{next: next, height: l.pos.MomentumHeight}
+	key := acceptKey{next: min(l.checked, l.pos.NextBatchID), height: l.pos.MomentumHeight}
 	if key == l.asked {
 		return nil
 	}
-	to, ok, err := l.rcfg.STF.NextAnchor(l.rcfg, l.pos, key.next)
+	accepted := func(height uint64) uint64 {
+		next := key.next
+		for next > 0 {
+			if at, ok := l.viewed[next-1]; ok && at <= height {
+				break
+			}
+			next--
+		}
+		return next
+	}
+	to, ok, err := l.rcfg.STF.NextAnchor(l.rcfg, l.pos, accepted)
 	if err != nil {
 		return err
 	}

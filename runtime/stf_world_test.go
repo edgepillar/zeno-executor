@@ -782,6 +782,7 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 		}
 	}
 	r.start()
+	reorgs := envInt("STF_REORGS", 7) // percent
 	fail := func(format string, args ...any) {
 		t.Fatalf("world %d: "+format, append([]any{seed}, args...)...)
 	}
@@ -830,12 +831,14 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 				}
 			}
 		}
-		if w.chance(7) && w.frontier > 6 {
+		for w.frontier > 6 && w.chance(reorgs) {
 			// A reorg takes back up to ConfirmationDepth momenta the
-			// executor consumed, and the operator rolls it back.
+			// executor consumed, and the operator rolls it back. The next
+			// one can come before it is where it was.
 			r.stop(false)
 			counts["reorgs"] += r.reorg(counts)
 			r.start()
+			time.Sleep(time.Duration(w.random.Intn(30)) * time.Millisecond)
 		}
 		if w.chance(8) {
 			kill := binary != "" && w.chance(50)

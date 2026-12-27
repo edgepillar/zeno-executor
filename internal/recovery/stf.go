@@ -234,21 +234,34 @@ func (s *STF) rollback(cfg Config, forkParent uint64) (Ready, error) {
 
 // NextAnchor returns the newest position the STF worker's anchor may
 // move to while the cursor is pos, and false when that is where it is.
-// The batches below next are accepted, and no rollback takes that back.
+// accepted returns how many batches are known to have been accepted at or
+// below a momentum height, as this executor has them.
 //
 // An operator can roll the domain back from a reorg to a fork parent up
-// to ConfirmationDepth momenta below the cursor (Rollback), and the STF
-// worker cannot return to a root before its anchor. So the position must
-// be that far below the cursor. All its batches must be accepted as
-// well: one that is not can be cut anew, and the position is then gone.
-func (s *STF) NextAnchor(cfg Config, pos Position, next uint64) (Position, bool, error) {
+// to ConfirmationDepth momenta below the cursor (Rollback). The STF
+// worker cannot return to a root before its anchor, and the reorg can
+// take back that a batch was accepted. So everything the anchor rests on
+// is at or below the newest committed position that is that far below the
+// cursor: the anchor, and the acceptance of its batches. A rollback then
+// ends at that position or above it, and so does a second one that
+// follows it.
+//
+// All batches of the anchor must be accepted: one that is not can be cut
+// anew, and its position is then gone.
+func (s *STF) NextAnchor(cfg Config, pos Position, accepted func(height uint64) uint64) (Position, bool, error) {
 	j, _, err := readSTFJournal(cfg.Layout)
 	if err != nil {
 		return Position{}, false, err
 	}
-	to := s.at
+	var floor uint64
 	for _, p := range j.Positions {
-		if p.MomentumHeight+cfg.ConfirmationDepth <= pos.MomentumHeight && p.NextBatchID <= next && p.MomentumHeight > to.MomentumHeight {
+		if p.MomentumHeight+cfg.ConfirmationDepth <= pos.MomentumHeight {
+			floor = p.MomentumHeight
+		}
+	}
+	next, to := accepted(floor), s.at
+	for _, p := range j.Positions {
+		if p.MomentumHeight <= floor && p.NextBatchID <= next && p.MomentumHeight > to.MomentumHeight {
 			to = p
 		}
 	}
