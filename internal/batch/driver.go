@@ -71,10 +71,13 @@ type ReceiptStore interface {
 
 // Config is a Driver's construction-time configuration. Every field is validated by New.
 type Config struct {
-	DomainID     uint32
-	ExecutorID   types.Address
-	Domain       domain.Domain
-	Store        *state.Store
+	DomainID   uint32
+	ExecutorID types.Address
+	Domain     domain.Domain
+	Store      *state.Store
+	// STF, when set, executes the inputs in an STF worker, and Domain
+	// and Store are not used.
+	STF          *STF
 	Inputs       InputSource
 	Bundles      BundleStore
 	Receipts     ReceiptStore
@@ -174,10 +177,10 @@ type Driver struct {
 
 // New returns a Driver over cfg, rejecting a nil Domain, Store, Inputs, Bundles or Receipts.
 func New(cfg Config) (*Driver, error) {
-	if cfg.Domain == nil {
+	if cfg.STF == nil && cfg.Domain == nil {
 		return nil, errors.New("batch: Config.Domain is nil")
 	}
-	if cfg.Store == nil {
+	if cfg.STF == nil && cfg.Store == nil {
 		return nil, errors.New("batch: Config.Store is nil")
 	}
 	if cfg.Inputs == nil {
@@ -340,6 +343,17 @@ func (d *Driver) nextBatch(to uint64, aligned bool) (Batch, bool, error) {
 	if d.carried != nil {
 		rec := *d.carried
 		d.carried = nil
+		if d.cfg.STF != nil {
+			// The STF worker undid the input at the end of the batch
+			// before this one, so it runs again.
+			var err error
+			if rec, err = d.computeSTF(rec.input); err != nil {
+				return Batch{}, false, err
+			}
+			if d.cfg.OnApplied != nil {
+				d.cfg.OnApplied(rec.input.Ctx.GlobalInputIndex)
+			}
+		}
 
 		if aligned {
 			if rec.input.Ctx.GlobalInputIndex > to {
@@ -486,6 +500,9 @@ func (d *Driver) currentRoot() (types.Hash, error) {
 // apply, the non-SUCCESS effects invariant, and the witness proofs. Cap
 // evaluation (admitCandidate) and finishApply are driven by NextBatch.
 func (d *Driver) computeRecord(in ledger.Input) (applied, error) {
+	if d.cfg.STF != nil {
+		return d.computeSTF(in)
+	}
 	var rec applied
 	rec.input = in
 
@@ -624,6 +641,10 @@ func handOffCount(eff domain.Effects) int {
 // store is untouched. Either way it assembles and encodes the
 // ExecutionResult.
 func (d *Driver) finishApply(rec applied) (applied, error) {
+	if d.cfg.STF != nil {
+		// The STF worker has applied the input and encoded its result.
+		return rec, nil
+	}
 	if rec.eff.Status == codec.StatusSuccess {
 		post, err := d.cfg.Store.Apply(rec.eff.StateDiff)
 		if err != nil {

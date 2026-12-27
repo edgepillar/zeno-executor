@@ -142,13 +142,20 @@ func rebuild(br codec.BundleInputRecord, fee codec.U256, cfg codec.RuntimeConfig
 // Assemble builds, stores and self-verifies batch id over records,
 // which must be non-empty and in input order, exactly as NextBatch
 // builds a batch over the same inputs. The next batch the driver
-// builds is then id+1. A store failure wraps ErrStore.
+// builds is then id+1. A store failure wraps ErrStore. An STF worker
+// applies the inputs again: it holds a root only where a batch ended.
 func (d *Driver) Assemble(id uint64, records []Record) (Batch, error) {
 	applieds := make([]applied, len(records))
 	for i, r := range records {
 		applieds[i] = r.a
 	}
 	d.batchID = id
+	if d.cfg.STF != nil && len(records) > 0 {
+		var err error
+		if applieds, err = d.cfg.STF.again(id, d.cfg.ExecutorID, records); err != nil {
+			return Batch{}, err
+		}
+	}
 	b, err := d.assemble(applieds)
 	if err != nil {
 		return Batch{}, err
@@ -169,8 +176,16 @@ func (d *Driver) Resume(id uint64, open []Record) error {
 	}
 	d.batchID = id
 	d.open = nil
+	if d.cfg.STF != nil && len(open) > 0 {
+		var err error
+		d.open, err = d.cfg.STF.again(id, d.cfg.ExecutorID, open)
+		return err
+	}
 	for _, r := range open {
 		d.open = append(d.open, r.a)
 	}
 	return nil
 }
+
+// Status is the record's receipt status.
+func (r Record) Status() codec.Status { return r.a.eff.Status }

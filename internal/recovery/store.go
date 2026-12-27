@@ -53,6 +53,9 @@ const (
 // Batches) is that directory.
 type Layout struct {
 	Root, Snapshots, Bundles, Receipts, Batches, Cursor, Momenta, Meta, Pruned, Recut string
+	// State is the directory only the STF worker opens, and STF the path
+	// of stf.json. Both are used only with an STF worker.
+	State, STF string
 }
 
 // ResolveLayout returns the tree for domainID under storagePath
@@ -71,6 +74,8 @@ func ResolveLayout(storagePath string, domainID uint32) Layout {
 		Meta:      filepath.Join(root, "meta.json"),
 		Pruned:    filepath.Join(root, "pruned.json"),
 		Recut:     filepath.Join(root, "recut.json"),
+		State:     filepath.Join(root, "state"),
+		STF:       filepath.Join(root, "stf.json"),
 	}
 }
 
@@ -364,6 +369,10 @@ func PruneAbove(l Layout, pos Position, progress func()) error {
 				return err
 			}
 		}
+	}
+
+	if err := prunePositions(l, pos); err != nil {
+		return err
 	}
 
 	window, err := ReadMomentumWindow(l)
@@ -860,17 +869,24 @@ func Commit(cfg Config, store *state.Store, pos Position, records []BatchRecord,
 	}
 	replace := havePrev && len(records) > 0 && records[0].BatchID < prev.NextBatchID
 
-	meta, err := json.Marshal(pos)
-	if err != nil {
-		return fmt.Errorf("recovery: encode position: %w", err)
-	}
-	snapName, err := store.SaveSnapshotWithProgress(cfg.Layout.Snapshots, state.SnapshotHeader{
-		InputSeq:    pos.LastInputSeq,
-		STFSpecHash: cfg.STFSpecHash,
-		Meta:        meta,
-	}, cfg.progress(pos.LastInputSeq))
-	if err != nil {
-		return fmt.Errorf("recovery: %w", err)
+	var snapName string
+	if cfg.STF != nil {
+		if err := addPosition(cfg.Layout, pos); err != nil {
+			return err
+		}
+	} else {
+		meta, err := json.Marshal(pos)
+		if err != nil {
+			return fmt.Errorf("recovery: encode position: %w", err)
+		}
+		snapName, err = store.SaveSnapshotWithProgress(cfg.Layout.Snapshots, state.SnapshotHeader{
+			InputSeq:    pos.LastInputSeq,
+			STFSpecHash: cfg.STFSpecHash,
+			Meta:        meta,
+		}, cfg.progress(pos.LastInputSeq))
+		if err != nil {
+			return fmt.Errorf("recovery: %w", err)
+		}
 	}
 
 	var merged []MomentumRef
@@ -914,10 +930,10 @@ func Commit(cfg Config, store *state.Store, pos Position, records []BatchRecord,
 		}
 	}
 
-	if err := retainSnapshots(cfg, pos, snapName); err != nil {
-		return err
+	if cfg.STF != nil {
+		return nil
 	}
-	return nil
+	return retainSnapshots(cfg, pos, snapName)
 }
 
 // recutJournal is the commit recut.json describes: a commit that
@@ -947,6 +963,9 @@ var afterReplacedRecord = func(uint64) error { return nil }
 // rollback to it would resume under the wrong ids. It syncs snapshots/
 // after the removals, so a power loss cannot bring one back.
 func dropRenumbered(l Layout, from uint64, keep Position) error {
+	if err := dropPositions(l, func(p Position) bool { return p.NextBatchID > from && p != keep }); err != nil {
+		return err
+	}
 	snaps, err := listPositioned(l)
 	if err != nil {
 		return err

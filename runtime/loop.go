@@ -20,11 +20,13 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 	"github.com/Zeno-L2/zeno-executor/internal/settlement"
 	"github.com/Zeno-L2/zeno-executor/internal/state"
+	"github.com/Zeno-L2/zeno-executor/internal/stfworker"
 )
 
 // pollInterval is how long the loop waits when the follower has nothing further: it advances
-// only as the confirmation frontier moves.
-const pollInterval = time.Second
+// only as the confirmation frontier moves. A package-level variable so this package's tests can
+// lower it.
+var pollInterval = time.Second
 
 // commitInputInterval is how many inputs commitBoundary lets through before it forces a commit
 // boundary. Sixteen full-cap batches; a crash re-derives at most that many inputs plus one
@@ -95,6 +97,7 @@ var errFollowSource = errors.New("runtime: accepted-entry read")
 // until the next commit.
 type loop struct {
 	cfg      Config
+	stf      *batch.STF // nil without an STF worker
 	rcfg     recovery.Config
 	executor types.Address
 	dom      domain.Domain
@@ -122,6 +125,14 @@ type loop struct {
 	// checked is the lowest id among this executor's own batches that
 	// the run has not matched against Settlement's accepted entry.
 	checked uint64
+	// asked is what acceptStep last looked for a batch with, so that it
+	// reads the records once per change.
+	asked acceptKey
+	// view is a height the last read of the accepted entries was at or
+	// below, and viewed that height for each matched batch. Both are kept
+	// only with an STF worker.
+	view   uint64
+	viewed map[uint64]uint64
 	// heightRead is the consumed momentum height at which follow last
 	// read nextBatchId. idle is set when the last pass built no batch.
 	heightRead uint64
@@ -188,6 +199,7 @@ func (l *loop) build(rdy recovery.Ready) error {
 		ExecutorID:   l.executor,
 		Domain:       l.dom,
 		Store:        rdy.Store,
+		STF:          l.stf,
 		Inputs:       boundary,
 		Bundles:      l.bundles,
 		Receipts:     l.receipts,
@@ -196,6 +208,9 @@ func (l *loop) build(rdy recovery.Ready) error {
 	})
 	if err != nil {
 		return err
+	}
+	if l.stf != nil && l.stf.InputChain() != trail.ChainValue {
+		return fmt.Errorf("the STF worker is at input chain value %s, not the committed %s", l.stf.InputChain(), trail.ChainValue)
 	}
 	l.store, l.follower, l.driver, l.boundary = rdy.Store, follower, driver, boundary
 	l.pos = rdy.Position
@@ -207,10 +222,14 @@ func (l *loop) build(rdy recovery.Ready) error {
 func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 	l.anchor, l.haveAnchor, l.verify = rdy.Anchor, rdy.HaveAnchor, rdy.VerifyAnchor
 	if err := l.build(rdy); err != nil {
-		rdy.Store.Close()
+		if rdy.Store != nil {
+			rdy.Store.Close()
+		}
 		return halt(err)
 	}
-	defer func() { l.store.Close() }()
+	if l.store != nil {
+		defer func() { l.store.Close() }()
+	}
 
 	l.checked = l.pos.NextBatchID
 	if rdy.HaveRecords {
@@ -343,6 +362,10 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 		// supervisor's crash-loop halt.
 		case errors.Is(err, batch.ErrStore):
 			return err
+		// The STF worker ended, and this process ends with it. The
+		// supervisor's restart rules apply to the pair.
+		case errors.Is(err, stfworker.ErrGone):
+			return err
 		case err != nil:
 			return halt(err)
 		}
@@ -356,6 +379,7 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 				l.accepted = l.accepted[1:]
 				l.recheck = true
 				l.checked = id + 1
+				l.matched(id)
 			}
 			if l.verify {
 				if err := l.checkAnchor(b); err != nil {
@@ -366,6 +390,9 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 		}
 
 		if err := l.commitStep(); err != nil {
+			return err
+		}
+		if err := l.acceptStep(); err != nil {
 			return err
 		}
 
@@ -387,7 +414,7 @@ func (l *loop) acceptedFor(id uint64) (*definition.BatchEntry, error) {
 	if id >= l.chainNext && !l.recheck {
 		return nil, nil
 	}
-	next, entries, err := l.cfg.Cursor.AcceptedEntries(l.cfg.DomainID, id)
+	next, entries, err := l.acceptedEntries(id)
 	if err != nil {
 		return nil, err
 	}
@@ -668,7 +695,7 @@ func (l *loop) follow() error {
 	}
 
 	for first := true; first || (l.checked < own && l.checked < l.chainNext); first = false {
-		next, entries, err := l.cfg.Cursor.AcceptedEntries(l.cfg.DomainID, l.checked)
+		next, entries, err := l.acceptedEntries(l.checked)
 		if err != nil {
 			return sourceErr(err)
 		}
@@ -686,6 +713,7 @@ func (l *loop) follow() error {
 			}
 			err = settlement.EntryMatches(e, b.c)
 			if err == nil {
+				l.matched(l.checked)
 				l.checked++
 				continue
 			}
@@ -887,7 +915,7 @@ func (l *loop) recut(k uint64, entries []*definition.BatchEntry) error {
 	id, win, openSet := k, entries, false
 	for {
 		if len(win) == 0 && id < l.chainNext {
-			next, fetched, err := l.cfg.Cursor.AcceptedEntries(l.cfg.DomainID, id)
+			next, fetched, err := l.acceptedEntries(id)
 			if err != nil {
 				return sourceErr(err)
 			}
@@ -913,7 +941,7 @@ func (l *loop) recut(k uint64, entries []*definition.BatchEntry) error {
 		}
 		b, err := l.driver.Assemble(id, recs)
 		if err != nil {
-			if errors.Is(err, batch.ErrStore) {
+			if errors.Is(err, batch.ErrStore) || errors.Is(err, stfworker.ErrGone) {
 				return err
 			}
 			return halt(err)
@@ -922,6 +950,7 @@ func (l *loop) recut(k uint64, entries []*definition.BatchEntry) error {
 			return l.misaligned(id, err)
 		}
 		out = append(out, built{c: b.Commitment, fees: b.Fees})
+		l.matched(id)
 		id++
 		win = win[1:]
 	}
@@ -938,7 +967,7 @@ func (l *loop) recut(k uint64, entries []*definition.BatchEntry) error {
 			}
 			b, err := l.driver.Assemble(id, set)
 			if err != nil {
-				if errors.Is(err, batch.ErrStore) {
+				if errors.Is(err, batch.ErrStore) || errors.Is(err, stfworker.ErrGone) {
 					return err
 				}
 				return halt(err)
@@ -948,6 +977,9 @@ func (l *loop) recut(k uint64, entries []*definition.BatchEntry) error {
 		}
 	}
 	if err := l.driver.Resume(id, open); err != nil {
+		if errors.Is(err, stfworker.ErrGone) {
+			return err
+		}
 		return halt(err)
 	}
 

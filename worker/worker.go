@@ -20,9 +20,12 @@ import (
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
+	"github.com/Zeno-L2/zeno-executor/internal/batch"
 	"github.com/Zeno-L2/zeno-executor/internal/ipc"
+	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 	"github.com/Zeno-L2/zeno-executor/internal/simipc"
+	"github.com/Zeno-L2/zeno-executor/internal/stfworker"
 	"github.com/Zeno-L2/zeno-executor/internal/znnd"
 	"github.com/Zeno-L2/zeno-executor/runtime"
 )
@@ -97,20 +100,25 @@ func run(ctx context.Context, conn io.ReadWriter, newPlugin NewPlugin) int {
 		return ipc.ExitConfig
 	}
 
-	plugin, err := newPlugin(cfg)
-	if err != nil {
-		log.Printf("new plugin: %v", err)
-		return ipc.ExitConfig
-	}
+	var plugin domain.Domain
+	var startSTF func(string) (*batch.STF, error)
+	if cfg.STFWorkerBinary != "" {
+		startSTF = func(dir string) (*batch.STF, error) { return stfWorker(cfg, dir, client, client.ReportProgress) }
+	} else {
+		if plugin, err = newPlugin(cfg); err != nil {
+			log.Printf("new plugin: %v", err)
+			return ipc.ExitConfig
+		}
 
-	root, err := recovery.GenesisRoot(plugin)
-	if err != nil {
-		log.Printf("genesis: %v", err)
-		return ipc.ExitConfig
-	}
-	if root != cfg.GenesisStateRoot {
-		log.Printf("genesis: the plugin's genesis root %s is not the domain record's genesisStateRoot %s; refusing the domain", root, cfg.GenesisStateRoot)
-		return ipc.ExitConfig
+		root, err := recovery.GenesisRoot(plugin)
+		if err != nil {
+			log.Printf("genesis: %v", err)
+			return ipc.ExitConfig
+		}
+		if root != cfg.GenesisStateRoot {
+			log.Printf("genesis: the plugin's genesis root %s is not the domain record's genesisStateRoot %s; refusing the domain", root, cfg.GenesisStateRoot)
+			return ipc.ExitConfig
+		}
 	}
 
 	rt := runtime.New(runtime.Config{
@@ -126,6 +134,7 @@ func run(ctx context.Context, conn io.ReadWriter, newPlugin NewPlugin) int {
 		Assignments:       client,
 		Configs:           client,
 		Caps:              client,
+		StartSTF:          startSTF,
 		Anchors:           client,
 		Cursor:            client,
 		Retry:             retry,
@@ -133,7 +142,9 @@ func run(ctx context.Context, conn io.ReadWriter, newPlugin NewPlugin) int {
 		OnRecover:         client.ReportRecovered,
 		OnProgress:        client.ReportProgress,
 	})
-	rt.Register(plugin)
+	if plugin != nil {
+		rt.Register(plugin)
+	}
 	err = rt.Run(ctx)
 
 	status := exitStatus(err, client.Broken())
@@ -145,6 +156,21 @@ func run(ctx context.Context, conn io.ReadWriter, newPlugin NewPlugin) int {
 		}
 	}
 	return status
+}
+
+// stfWorker starts the STF worker cfg names on the state in dir and
+// refuses the domain when its genesis is not the registered one.
+func stfWorker(cfg Config, dir string, caps ledger.CapProver, progress func(uint64)) (*batch.STF, error) {
+	w, err := stfworker.Start(stfworker.Config{Binary: cfg.STFWorkerBinary, DomainID: cfg.DomainID, NetworkName: cfg.NetworkName, Directory: dir, OnProgress: func() { progress(0) }})
+	if err != nil {
+		return nil, err
+	}
+	if g := w.Hello().Genesis; g != cfg.GenesisStateRoot {
+		w.Close()
+		return nil, fmt.Errorf("%w: the STF worker's genesis root %s is not the domain record's genesisStateRoot %s; refusing the domain", runtime.ErrConfig, g, cfg.GenesisStateRoot)
+	}
+	log.Printf("STF worker %s, process %d, at root %s", w.Hello().Revision, w.PID(), w.Hello().Anchor)
+	return batch.NewSTF(w, cfg.DomainID, caps)
 }
 
 // exitStatus maps runtime.Run's result and the channel's broken state

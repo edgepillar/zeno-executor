@@ -130,11 +130,14 @@ type Config struct {
 	STFSpecHash       types.Hash
 	ConfirmationDepth uint64
 	Domain            domain.Domain
-	Momenta           ledger.MomentumSource
-	Anchors           AnchorSource
-	Accepted          AcceptedSource
-	Bundles           *BundleStore
-	Retry             RetryPolicy
+	// STF, when set, is the STF worker that holds the state in place of
+	// Domain and the snapshots.
+	STF      *STF
+	Momenta  ledger.MomentumSource
+	Anchors  AnchorSource
+	Accepted AcceptedSource
+	Bundles  *BundleStore
+	Retry    RetryPolicy
 	// RollbackReorg holds the operator's -rollback-reorg hashes for
 	// this domain. Boot rolls back to the fork parent only when the
 	// cursor's MomentumHash is one of them and the node no longer holds
@@ -181,7 +184,7 @@ func (c Config) validate(need int) error {
 	if c.ConfirmationDepth < 1 || c.ConfirmationDepth > MaxConfirmationDepth {
 		return fmt.Errorf("recovery: ConfirmationDepth %d is outside [1, %d]", c.ConfirmationDepth, MaxConfirmationDepth)
 	}
-	if need&needDomain != 0 && c.Domain == nil {
+	if need&needDomain != 0 && c.Domain == nil && c.STF == nil {
 		return errors.New("recovery: Config.Domain is nil")
 	}
 	if need&needMomenta != 0 && c.Momenta == nil {
@@ -237,10 +240,10 @@ func halted(format string, args ...any) error {
 }
 
 // asHalt makes err wrap ErrHalted unless it already does, or unless
-// it wraps ErrSourceUnavailable or ErrBundleRead, which it returns
-// unchanged: neither is a consistency fault.
+// it wraps ErrSourceUnavailable, ErrBundleRead or ErrTransient, which
+// it returns unchanged: none is a consistency fault.
 func asHalt(err error) error {
-	if err == nil || errors.Is(err, ErrHalted) || errors.Is(err, ErrSourceUnavailable) || errors.Is(err, ErrBundleRead) {
+	if err == nil || errors.Is(err, ErrHalted) || errors.Is(err, ErrSourceUnavailable) || errors.Is(err, ErrBundleRead) || errors.Is(err, ErrTransient) {
 		return err
 	}
 	return fmt.Errorf("%w: %w", ErrHalted, err)
@@ -354,11 +357,18 @@ func boot(cfg Config) (Ready, error) {
 		if err := PruneAbove(cfg.Layout, Position{}, cfg.progress(0)); err != nil {
 			return rdy, err
 		}
-		store, err := openGenesis(cfg)
-		if err != nil {
-			return rdy, err
+		if cfg.STF != nil {
+			if err := cfg.STF.fresh(cfg.Layout); err != nil {
+				return rdy, err
+			}
+			rdy = Ready{Fresh: true}
+		} else {
+			store, err := openGenesis(cfg)
+			if err != nil {
+				return rdy, err
+			}
+			rdy = Ready{Store: store, Fresh: true}
 		}
-		rdy = Ready{Store: store, Fresh: true}
 	} else {
 		if err := validatePosition(pos); err != nil {
 			return rdy, halted("cursor is malformed: %v", err)
@@ -374,6 +384,11 @@ func boot(cfg Config) (Ready, error) {
 		case !ok:
 			return rdy, halted("reorg deeper than confirmationDepth %d: domain %d: the node's momentum at the cursor's height %d is %s, not the committed %s; the fork is below every momentum height this executor still has a record of: check the node; if the chain did reorg, "+resyncRemedy,
 				cfg.ConfirmationDepth, cfg.DomainID, pos.MomentumHeight, node, pos.MomentumHash, cfg.Layout.Root)
+		case height == pos.MomentumHeight && cfg.STF != nil:
+			if err := cfg.STF.restore(cfg.Layout, pos); err != nil {
+				return rdy, err
+			}
+			rdy = Ready{Position: pos}
 		case height == pos.MomentumHeight:
 			store, err := loadSnapshot(cfg, pos)
 			if err != nil {
@@ -431,6 +446,9 @@ func boot(cfg Config) (Ready, error) {
 	scan, err := scanBatches(cfg.Layout, anchor, haveAnchor, prunable, rdy.Position.NextBatchID, cfg.progress(rdy.Position.LastInputSeq))
 	if err != nil {
 		return rdy, err
+	}
+	if cfg.STF != nil {
+		scan.keepFrom(cfg.STF.at.NextBatchID)
 	}
 	afterBatchScan()
 
@@ -936,6 +954,9 @@ func Rollback(cfg Config, forkParent uint64) (Ready, error) {
 	if err := cfg.validate(needDomain); err != nil {
 		return Ready{}, err
 	}
+	if cfg.STF != nil {
+		return cfg.STF.rollback(cfg, forkParent)
+	}
 	snaps, err := listPositioned(cfg.Layout)
 	if err != nil {
 		return Ready{}, err
@@ -1010,17 +1031,22 @@ func Rollback(cfg Config, forkParent uint64) (Ready, error) {
 		store.Close()
 		return Ready{}, err
 	}
-	survivors, err := ReadMomentumWindow(cfg.Layout)
-	if err != nil {
+	if err := anchorWindow(cfg.Layout, pos); err != nil {
 		store.Close()
 		return Ready{}, err
 	}
+	return Ready{Store: store, Position: pos}, nil
+}
+
+// anchorWindow is Rollback's window step at the restored position pos.
+func anchorWindow(l Layout, pos Position) error {
+	survivors, err := ReadMomentumWindow(l)
+	if err != nil {
+		return err
+	}
 	self := MomentumRef{Height: pos.MomentumHeight, Hash: pos.MomentumHash}
 	if n := len(survivors); n == 0 || survivors[n-1] != self {
-		if err := writeMomentumWindow(cfg.Layout, []MomentumRef{self}); err != nil {
-			store.Close()
-			return Ready{}, err
-		}
+		return writeMomentumWindow(l, []MomentumRef{self})
 	}
-	return Ready{Store: store, Position: pos}, nil
+	return nil
 }

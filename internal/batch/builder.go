@@ -339,6 +339,11 @@ func (d *Driver) assemble(records []applied) (Batch, error) {
 		FeeTotal:          fee,
 		ProofData:         nil,
 	}
+	if d.cfg.STF != nil {
+		if err := d.cfg.STF.end(records, commitment); err != nil {
+			return Batch{}, err
+		}
+	}
 
 	return Batch{Commitment: commitment, Receipts: receipts, Bundle: bundle, Fees: fees}, nil
 }

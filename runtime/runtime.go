@@ -22,6 +22,7 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/lease"
 	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/stfworker"
 )
 
 var (
@@ -77,8 +78,15 @@ type Config struct {
 	// Caps answers Settlement's withdrawal caps for DomainID. An error wrapping
 	// recovery.ErrHalted halts Run; any other error ends Run at once with
 	// recovery.ErrSourceUnavailable, and a restart re-derives from the last commit.
-	Caps    ledger.CapSource
-	Anchors recovery.AnchorSource
+	Caps ledger.CapSource
+	// StartSTF, when set, starts the STF worker that executes the inputs
+	// and holds the state in the directory it is given. Run calls it
+	// under the domain's lock and ends the STF worker when it returns.
+	// No domain is registered then, and Caps is not used: the STF worker
+	// reads the caps with their proofs. An error wrapping ErrConfig
+	// refuses the domain, and any other is transient.
+	StartSTF func(stateDir string) (*batch.STF, error)
+	Anchors  recovery.AnchorSource
 	// Cursor answers Settlement's nextBatchId and accepted entries for DomainID. An error
 	// wrapping recovery.ErrHalted halts Run; any other error is retried as a source outage.
 	Cursor CursorSource
@@ -169,7 +177,7 @@ func (c Config) validate() error {
 	if c.Configs == nil {
 		return fmt.Errorf("%w: runtime config source is required", ErrConfig)
 	}
-	if c.Caps == nil {
+	if c.Caps == nil && c.StartSTF == nil {
 		return fmt.Errorf("%w: withdrawal cap source is required", ErrConfig)
 	}
 	if c.Anchors == nil {
@@ -223,7 +231,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 	}
 
 	d, ok := r.domains[r.cfg.DomainID]
-	if !ok {
+	if !ok && r.cfg.StartSTF == nil {
 		return fmt.Errorf("%w: no domain registered for domainId %d", ErrConfig, r.cfg.DomainID)
 	}
 
@@ -273,6 +281,31 @@ func (r *Runtime) Run(ctx context.Context) error {
 		RollbackReorg:     r.cfg.RollbackReorg,
 		OnProgress:        r.cfg.OnProgress,
 	}
+	outer := ctx
+	var stf *batch.STF
+	if r.cfg.StartSTF != nil {
+		if stf, err = r.cfg.StartSTF(layout.State); err != nil {
+			return fmt.Errorf("runtime: STF worker: %w", err)
+		}
+		defer stf.Close()
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-stf.Exited():
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		rcfg.STF = &recovery.STF{
+			Genesis: stf.Genesis(),
+			Anchor:  stf.Anchor(),
+			CatchUp: func(from recovery.Position, records []recovery.BatchRecord) (types.Hash, error) {
+				return r.cfg.catchUp(stf, executor, bundles, receipts, from, records)
+			},
+		}
+	}
 	ready, err := recovery.Boot(rcfg)
 	if err != nil {
 		return fmt.Errorf("runtime: boot: %w", err)
@@ -281,8 +314,11 @@ func (r *Runtime) Run(ctx context.Context) error {
 	log.Printf("runtime: executor %q registered domain %d (%T), ready at momentum height %d (fresh: %t)",
 		r.cfg.ExecutorID, r.cfg.DomainID, d, ready.Position.MomentumHeight, ready.Fresh)
 
-	lp := &loop{cfg: r.cfg, rcfg: rcfg, executor: executor, dom: d, bundles: bundles, receipts: receipts}
+	lp := &loop{cfg: r.cfg, stf: stf, rcfg: rcfg, executor: executor, dom: d, bundles: bundles, receipts: receipts}
 	err = lp.run(ctx, ready)
+	if err == nil && outer.Err() == nil {
+		err = fmt.Errorf("runtime: %w: it ended while the domain worker ran", stfworker.ErrGone)
+	}
 
 	log.Printf("runtime: shutting down")
 	return err
