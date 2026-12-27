@@ -171,9 +171,22 @@ func TestSTFWorkerIsIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// It may hold its channel twice, but not the domain worker's to the
+	// supervisor, which both know as descriptor 3.
+	target := func(pid int, fd string) string {
+		to, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, fd))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return to
+	}
+	channel := target(r.stf, "3")
+	if channel == target(r.proc.PID(), "3") {
+		t.Error("the STF worker holds the supervisor's channel")
+	}
 	for _, fd := range fds {
-		to, _ := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", r.stf, fd.Name()))
-		if n, err := strconv.Atoi(fd.Name()); err != nil || n > 3 && to != filepath.Join(layout.State, "state.log") {
+		n, err := strconv.Atoi(fd.Name())
+		if to := target(r.stf, fd.Name()); err != nil || n > 3 && to != channel && to != filepath.Join(layout.State, "state.log") {
 			t.Errorf("the STF worker holds descriptor %s: %s", fd.Name(), to)
 		}
 	}
@@ -204,9 +217,13 @@ func TestSTFWorkerIsIsolated(t *testing.T) {
 		t.Errorf("the worker's end is %+v, want exit status 1", e)
 	}
 
-	// Neither gets the memory it needs.
-	r = start(6 << 20)
-	r.stf = r.proc.PID()
+	// The two share one memory limit, and running into it ends both.
+	r = start(256 << 20)
+	r.stf = childOf(t, r.proc.PID())
+	leaf := filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(strings.TrimSpace(procFile(t, r.stf, "cgroup")), "0::"))
+	if err := os.WriteFile(filepath.Join(leaf, "memory.max"), []byte("65536"), 0); err != nil {
+		t.Fatal(err)
+	}
 	if e := ended(r, "running out of memory"); !e.OOMKilled {
 		t.Errorf("the worker's end is %+v, want it killed for its memory", e)
 	}
