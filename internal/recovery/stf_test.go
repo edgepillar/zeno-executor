@@ -129,3 +129,62 @@ func TestNextAnchor(t *testing.T) {
 		}
 	}
 }
+
+// TestRollbackBelowTheAnchorStartsOver rolls back to a fork parent below
+// the STF worker's anchor. The domain goes back to genesis, and so does
+// one whose rollback was cut short after it had removed the cursor.
+func TestRollbackBelowTheAnchorStartsOver(t *testing.T) {
+	genesis := types.Hash{1}
+	for _, cut := range []bool{false, true} {
+		cfg := testConfig(t, 4)
+		l := cfg.Layout
+		s := &STF{Genesis: genesis, Anchor: genesis}
+		if err := s.fresh(l); err != nil {
+			t.Fatal(err)
+		}
+		at, cursor := stfPosition(5, 1), stfPosition(9, 2)
+		for _, p := range []Position{at, cursor} {
+			if err := addPosition(l, p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.MoveAnchor(l, at, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		for id := range uint64(2) {
+			if err := writeJSON(batchPath(l, id), BatchRecord{BatchID: id}, readFileMode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writeJSON(l.Cursor, cursor, privateFileMode); err != nil {
+			t.Fatal(err)
+		}
+
+		over := 0
+		cfg.STF = &STF{Genesis: genesis, Anchor: at.PostStateRoot, StartOver: func() (types.Hash, error) {
+			if over++; cut && over == 1 {
+				return types.Hash{}, ErrTransient
+			}
+			return genesis, nil
+		}}
+		rdy, err := cfg.STF.rollback(cfg, 4)
+		if cut {
+			if !errors.Is(err, ErrTransient) || errors.Is(err, ErrHalted) {
+				t.Fatalf("rollback = %v, want ErrTransient", err)
+			}
+			if _, found, err := ReadCursor(l); err != nil || found {
+				t.Fatalf("cursor found %v, %v after the cut", found, err)
+			}
+			err, rdy = cfg.STF.fresh(l), Ready{Fresh: true} // what the next boot does
+		}
+		if err != nil || !rdy.Fresh || cfg.STF.at != (Position{}) {
+			t.Fatalf("cut %v: %+v at %+v, %v, want a fresh start", cut, rdy, cfg.STF.at, err)
+		}
+		if _, ok, _ := ReadBatchRecord(l, 0); ok {
+			t.Fatal("record 0 is left")
+		}
+		if j, ok, err := readSTFJournal(l); err != nil || !ok || len(j.Positions) != 0 || j.Anchor != (Position{}) {
+			t.Fatalf("stf.json = %+v, %v, %v", j, ok, err)
+		}
+	}
+}

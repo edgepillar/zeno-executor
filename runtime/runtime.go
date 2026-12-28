@@ -287,22 +287,24 @@ func (r *Runtime) Run(ctx context.Context) error {
 		if stf, err = r.cfg.StartSTF(layout.State); err != nil {
 			return fmt.Errorf("runtime: STF worker: %w", err)
 		}
-		defer stf.Close()
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
-		go func() {
-			select {
-			case <-stf.Exited():
-				cancel()
-			case <-ctx.Done():
-			}
-		}()
+		defer func() { stf.Close() }()
 		rcfg.STF = &recovery.STF{
 			Genesis: stf.Genesis(),
 			Anchor:  stf.Anchor(),
 			CatchUp: func(from recovery.Position, records []recovery.BatchRecord) (types.Hash, error) {
 				return r.cfg.catchUp(stf, executor, bundles, receipts, from, records)
+			},
+			StartOver: func() (types.Hash, error) {
+				stf.Close()
+				if err := os.RemoveAll(layout.State); err != nil {
+					return types.Hash{}, fmt.Errorf("%w: remove the STF worker's state: %w", recovery.ErrTransient, err)
+				}
+				next, err := r.cfg.StartSTF(layout.State)
+				if err != nil {
+					return types.Hash{}, fmt.Errorf("%w: STF worker: %w", recovery.ErrTransient, err)
+				}
+				stf = next
+				return stf.Anchor(), nil
 			},
 		}
 	}
@@ -314,6 +316,20 @@ func (r *Runtime) Run(ctx context.Context) error {
 	log.Printf("runtime: executor %q registered domain %d (%T), ready at momentum height %d (fresh: %t)",
 		r.cfg.ExecutorID, r.cfg.DomainID, d, ready.Position.MomentumHeight, ready.Fresh)
 
+	if stf != nil {
+		// While it boots, this process asks the STF worker often enough to
+		// notice its end. Later it can wait for the next momentum.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-stf.Exited():
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
 	lp := &loop{cfg: r.cfg, stf: stf, rcfg: rcfg, executor: executor, dom: d, bundles: bundles, receipts: receipts}
 	err = lp.run(ctx, ready)
 	if err == nil && outer.Err() == nil {

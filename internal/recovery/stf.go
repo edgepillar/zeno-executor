@@ -29,6 +29,10 @@ type STF struct {
 	// consistency fault unless it wraps ErrSourceUnavailable or
 	// ErrTransient.
 	CatchUp func(from Position, records []BatchRecord) (types.Hash, error)
+	// StartOver ends the STF worker, removes its state and starts it
+	// again, and returns the root it is at then. It is called when
+	// nothing is committed, where the Go STF drops every snapshot.
+	StartOver func() (types.Hash, error)
 
 	// at is the position of the STF worker's anchor.
 	at Position
@@ -113,8 +117,18 @@ func prunePositions(l Layout, pos Position) error {
 	})
 }
 
-// fresh starts a domain that has committed nothing.
+// fresh starts a domain that has committed nothing. After a rollback to
+// genesis, or one that was cut short, the STF worker still has its old
+// state.
 func (s *STF) fresh(l Layout) error {
+	if s.Anchor != s.Genesis && s.StartOver != nil {
+		enter("the STF worker starts over")
+		root, err := s.StartOver()
+		if err != nil {
+			return err
+		}
+		s.Anchor = root
+	}
 	if s.Anchor != s.Genesis {
 		return halted("nothing is committed and the STF worker is at root %s: "+resyncRemedy, s.Anchor, l.Root)
 	}
@@ -186,9 +200,10 @@ func (s *STF) catchUp(l Layout, pos Position) error {
 }
 
 // rollback is Rollback with an STF worker. The STF worker has no state
-// before its anchor, so the newest committed position at or below
-// forkParent must be at or after it. NextAnchor sees to that for every
-// fork the recorded momentum window can show.
+// before its anchor. NextAnchor sees to it that a reorg does not go below
+// that, but a second one before the domain is back where it was can. The
+// domain then goes back to genesis, as it does when no snapshot of the Go
+// STF is old enough.
 func (s *STF) rollback(cfg Config, forkParent uint64) (Ready, error) {
 	l := cfg.Layout
 	j, err := s.locate(l)
@@ -201,10 +216,7 @@ func (s *STF) rollback(cfg Config, forkParent uint64) (Ready, error) {
 			to = p
 		}
 	}
-	if to.MomentumHeight < s.at.MomentumHeight {
-		return Ready{}, halted("the fork parent %d is below momentum %d, where the STF worker's durable root is: "+resyncRemedy, forkParent, s.at.MomentumHeight, l.Root)
-	}
-	if to.MomentumHeight == 0 {
+	if to.MomentumHeight == 0 || to.MomentumHeight < s.at.MomentumHeight {
 		enter("ROLLBACK to genesis")
 		beforeRollbackCursor()
 		if err := os.Remove(l.Cursor); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -243,7 +255,8 @@ func (s *STF) rollback(cfg Config, forkParent uint64) (Ready, error) {
 // take back that a batch was accepted. So the anchor, and the acceptance
 // of its batches, must be that far below the cursor. That holds for one
 // reorg. After its rollback the cursor is lower, and another reorg before
-// it is back can go below the anchor. The domain then has to re-sync.
+// it is back can go below the anchor. The rollback then goes to genesis,
+// and a domain that finds such an acceptance gone without one halts.
 //
 // All batches of the anchor must be accepted: one that is not can be cut
 // anew, and its position is then gone.
