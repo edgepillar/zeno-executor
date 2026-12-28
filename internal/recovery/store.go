@@ -53,9 +53,10 @@ const (
 // Batches) is that directory.
 type Layout struct {
 	Root, Snapshots, Bundles, Receipts, Batches, Cursor, Momenta, Meta, Pruned, Recut string
-	// State is the directory only the STF worker opens, and STF the path
-	// of stf.json. Both are used only with an STF worker.
-	State, STF string
+	// State is the directory only the STF worker opens, STF the path of
+	// stf.json, and Inputs the directory of the inputs after the STF
+	// worker's durable root. They are used only with an STF worker.
+	State, STF, Inputs string
 }
 
 // ResolveLayout returns the tree for domainID under storagePath
@@ -76,6 +77,7 @@ func ResolveLayout(storagePath string, domainID uint32) Layout {
 		Recut:     filepath.Join(root, "recut.json"),
 		State:     filepath.Join(root, "state"),
 		STF:       filepath.Join(root, "stf.json"),
+		Inputs:    filepath.Join(root, "inputs"),
 	}
 }
 
@@ -374,6 +376,9 @@ func PruneAbove(l Layout, pos Position, progress func()) error {
 	}
 
 	if err := prunePositions(l, pos); err != nil {
+		return err
+	}
+	if err := dropInputs(l, func(last uint64) bool { return pos.MomentumHeight == 0 || last > pos.LastInputSeq }); err != nil {
 		return err
 	}
 
@@ -874,6 +879,9 @@ func Commit(cfg Config, store *state.Store, pos Position, records []BatchRecord,
 
 	var snapName string
 	if cfg.STF != nil {
+		if err := cfg.STF.writeInputs(cfg.Layout, prev, pos); err != nil {
+			return err
+		}
 		if err := addPosition(cfg.Layout, pos); err != nil {
 			return err
 		}
@@ -1179,6 +1187,14 @@ func writeJSON(path string, v any, perm os.FileMode) error {
 // temporary file before its contents are synced, so the rename publishes the final mode whatever
 // the umask.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return writeAtomic(path, perm, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// writeAtomic is writeFileAtomic for contents that write puts out.
+func writeAtomic(path string, perm os.FileMode, write func(io.Writer) error) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
@@ -1190,7 +1206,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		os.Remove(tmp)
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
+	if err := write(f); err != nil {
 		f.Close()
 		os.Remove(tmp)
 		return err

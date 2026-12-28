@@ -264,7 +264,7 @@ const tmpPrefix = ".tmp-"
 // directory it cannot list or a file it cannot remove is logged and
 // left: a stale temporary file costs disk only.
 func removeStaleTemps(l Layout, progress func()) {
-	for _, dir := range []string{l.Root, l.Snapshots, l.Bundles, l.Receipts, l.Batches, filepath.Dir(l.Momenta)} {
+	for _, dir := range []string{l.Root, l.Snapshots, l.Bundles, l.Receipts, l.Batches, filepath.Dir(l.Momenta), l.Inputs} {
 		var stale []string
 		err := walkDir(dir, progress, func(e os.DirEntry) {
 			if strings.HasPrefix(e.Name(), tmpPrefix) && e.Type().IsRegular() {

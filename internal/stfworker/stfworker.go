@@ -287,7 +287,7 @@ func (w *Worker) Input(in ledger.Input, caps func(assets []codec.AssetID) (ledge
 	if codec.HasChunkData(record.InputEncoding) {
 		raw = append(raw, sized(in.Ctx.SourceData)...)
 	}
-	records, err := codec.DecodeBundleBounded(raw, cfg, uint32(len(record.InputEncoding)), cfg.MaxExecutionResult)
+	records, err := codec.DecodeBundleBounded(raw, cfg, uint32(len(record.InputEncoding)), maxFrame)
 	if err != nil || len(records) != 1 {
 		return out, w.wrong("the bundle record of input %d does not decode: %v", index, err)
 	}

@@ -18,42 +18,33 @@ import (
 // acceptKey is what the choice of the STF worker's next anchor depends
 // on.
 type acceptKey struct {
-	next     uint64 // the batches below it are accepted, matched and committed
-	consumed uint64 // the height of the last consumed momentum
+	next   uint64 // the batches below it are accepted, matched and committed
+	height uint64 // the cursor's momentum height
 }
 
 // acceptStep moves the STF worker's anchor to the newest committed
-// position that is ConfirmationDepth below the last consumed momentum and
-// whose batches Settlement had accepted by there, as this executor has
-// them (recovery.STF.NextAnchor). A read of Settlement that fails leaves
-// the anchor where it is until the next pass.
+// position that is ConfirmationDepth below the cursor and whose batches
+// Settlement had accepted by there, as this executor has them
+// (recovery.STF.NextAnchor). A read of Settlement that fails leaves the
+// anchor where it is until the next pass.
 func (l *loop) acceptStep() error {
 	stf, rec, layout := l.stf, l.rcfg.STF, l.rcfg.Layout
 	if stf == nil || stf.Busy() {
 		return nil
 	}
-	recent, depth := l.follower.RecentMomenta(), l.cfg.ConfirmationDepth
-	key := acceptKey{next: min(l.checked, l.pos.NextBatchID), consumed: l.pos.MomentumHeight}
-	if n := len(recent); n > 0 {
-		key.consumed = recent[n-1].Height
-	}
-	if key == l.asked || key.consumed <= depth {
+	key := acceptKey{next: min(l.checked, l.pos.NextBatchID), height: l.pos.MomentumHeight}
+	if key == l.asked {
 		return nil
 	}
-
-	// The momentum to ask at is one this run consumed or, right after a
-	// start, the one of a committed position.
-	deep := ledger.ConsumedMomentum{}
-	if n := uint64(len(recent)); n > depth {
-		deep = recent[n-1-depth]
-	} else if p, ok, err := rec.PositionBelow(layout, key.consumed-depth); err != nil {
-		return err
-	} else if ok {
-		deep = ledger.ConsumedMomentum{Height: p.MomentumHeight, Hash: p.MomentumHash}
-	}
-	to, ok, err := rec.NextAnchor(layout, deep.Height, key.next)
+	deep, ok, err := rec.Deep(l.rcfg, l.pos)
 	if err != nil {
 		return err
+	}
+	var to recovery.Position
+	if ok {
+		if to, ok, err = rec.NextAnchor(layout, deep.Height, key.next); err != nil {
+			return err
+		}
 	}
 	if ok {
 		accepted, err := l.cfg.Cursor.AcceptedAt(l.cfg.DomainID, deep.Height, deep.Hash)
@@ -81,31 +72,16 @@ func (l *loop) acceptStep() error {
 }
 
 // catchUp applies the batches records holds to the STF worker, which is
-// at the position from: recovery.STF.CatchUp.
-func (c Config) catchUp(stf *batch.STF, executor types.Address, bundles *recovery.BundleStore, receipts *recovery.ReceiptStore, from recovery.Position, records []recovery.BatchRecord) (types.Hash, error) {
-	lc := ledger.Config{
-		DomainID:          c.DomainID,
-		ConfirmationDepth: c.ConfirmationDepth,
-		StartHeight:       from.MomentumHeight + 1,
-		StartOrdinal:      from.NextOrdinal,
-		StartTrail:        from.Trail,
-		StartHash:         from.MomentumHash,
-		MaxBufferedInputs: commitInputInterval,
-		Source:            c.Momenta,
-		Assignments:       c.Assignments,
-		Configs:           c.Configs,
-	}
-	follower, err := ledger.New(lc)
-	if err != nil {
-		return types.Hash{}, err
-	}
+// at the position from, with the inputs in files: recovery.STF.CatchUp.
+func (c Config) catchUp(stf *batch.STF, executor types.Address, bundles *recovery.BundleStore, receipts *recovery.ReceiptStore, from recovery.Position, records []recovery.BatchRecord, files []string) (types.Hash, error) {
 	stf.StartAt(from.Trail.ChainValue)
-
+	inputs := stf.StoredInputs(files)
+	defer inputs.Close()
 	driver, err := batch.New(batch.Config{
 		DomainID:     c.DomainID,
 		ExecutorID:   executor,
 		STF:          stf,
-		Inputs:       follower,
+		Inputs:       inputs,
 		Bundles:      bundles,
 		Receipts:     receipts,
 		FirstBatchID: from.NextBatchID,
@@ -115,17 +91,10 @@ func (c Config) catchUp(stf *batch.STF, executor types.Address, bundles *recover
 		return types.Hash{}, err
 	}
 	for _, rec := range records {
-		var b batch.Batch
-		follower.LimitReadAhead(rec.LastInputSeq, true)
-		err := c.retrySource(func() error {
-			var ok bool
-			var err error
-			b, ok, err = driver.NextBatchTo(rec.LastInputSeq)
-			if err == nil && !ok {
-				err = fmt.Errorf("%w: the confirmed chain ends before input %d", recovery.ErrSourceUnavailable, rec.LastInputSeq)
-			}
-			return err
-		})
+		b, ok, err := driver.NextBatchTo(rec.LastInputSeq)
+		if err == nil && !ok {
+			err = fmt.Errorf("the stored inputs end before input %d", rec.LastInputSeq)
+		}
 		if err != nil {
 			return types.Hash{}, catchUpErr(fmt.Errorf("batch %d again: %w", rec.BatchID, err))
 		}
@@ -161,24 +130,6 @@ func (r retryCaps) ProveCaps(domainID uint32, height uint64, hash types.Hash, as
 			return read, err
 		}
 		time.Sleep(r.policy.SourceInterval)
-	}
-}
-
-// retrySource runs fn again while its error is a source outage, under
-// the configured policy.
-func (c Config) retrySource(fn func() error) error {
-	policy := c.Retry.WithDefaults()
-	for attempt := 1; ; attempt++ {
-		err := fn()
-		switch {
-		case err == nil, errors.Is(err, recovery.ErrHalted):
-			return err
-		case !errors.Is(err, ledger.ErrSourceRead) && !errors.Is(err, recovery.ErrSourceUnavailable):
-			return err
-		case attempt >= policy.SourceAttempts:
-			return fmt.Errorf("%w: %d times in a row: %w", recovery.ErrSourceUnavailable, attempt, err)
-		}
-		time.Sleep(policy.SourceInterval)
 	}
 }
 

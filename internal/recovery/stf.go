@@ -1,10 +1,15 @@
 package recovery
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/zenon-network/go-zenon/common/types"
 )
@@ -17,18 +22,22 @@ import (
 // come out, and one that was sent to Settlement before the restart is
 // still this executor's own.
 //
-// The anchor is always at a committed position, which says where on L1
-// the inputs after it begin. stf.json holds those positions, from the
-// anchor on.
+// The inputs of those batches, with the runtimeConfig and the proven caps
+// each ran under, are in inputs/, a file per commit. L1 may no longer have
+// them: a node drops old states, and the anchor of a domain with few
+// inputs is old. The anchor is always at a committed position. stf.json
+// holds those positions, from the anchor on.
 type STF struct {
 	Genesis types.Hash // the STF worker's own genesis root
 	Anchor  types.Hash // the durable root it started from
 	// CatchUp applies the batches of records to the STF worker, which is
-	// at the position from, the zero Position at genesis. It reads their
-	// inputs from L1 and returns the root it ends at. An error is a
-	// consistency fault unless it wraps ErrSourceUnavailable or
-	// ErrTransient.
-	CatchUp func(from Position, records []BatchRecord) (types.Hash, error)
+	// at the position from, the zero Position at genesis. Their inputs are
+	// in the files inputs, in order. It returns the root it ends at. An
+	// error is a consistency fault unless it wraps ErrTransient.
+	CatchUp func(from Position, records []BatchRecord, inputs []string) (types.Hash, error)
+	// WriteInputs writes the inputs from index from up to index last, as
+	// CatchUp reads them. It is called at a commit.
+	WriteInputs func(w io.Writer, from, last uint64) error
 	// StartOver ends the STF worker, removes its state and starts it
 	// again, and returns the root it is at then. It is called when
 	// nothing is committed, where the Go STF drops every snapshot.
@@ -120,6 +129,69 @@ func prunePositions(l Layout, pos Position) error {
 	})
 }
 
+// The name of a file in inputs/ is the index of its last input.
+const inputsExt = ".jsonl"
+
+// writeInputs writes the inputs a commit adds after the cursor prev. A
+// commit that only numbers batches anew adds none.
+func (s *STF) writeInputs(l Layout, prev, pos Position) error {
+	from := prev.LastInputSeq + 1
+	if prev.MomentumHeight == 0 {
+		from = 0
+	}
+	if from > pos.LastInputSeq {
+		return nil
+	}
+	err := os.MkdirAll(l.Inputs, 0o700)
+	if err == nil {
+		name := filepath.Join(l.Inputs, strconv.FormatUint(pos.LastInputSeq, 10)+inputsExt)
+		err = writeAtomic(name, privateFileMode, func(w io.Writer) error {
+			buffered := bufio.NewWriterSize(w, 1<<20)
+			if err := s.WriteInputs(buffered, from, pos.LastInputSeq); err != nil {
+				return err
+			}
+			return buffered.Flush()
+		})
+	}
+	if err != nil {
+		return fmt.Errorf("%w: write the inputs up to %d: %w", ErrTransient, pos.LastInputSeq, err)
+	}
+	return nil
+}
+
+// listInputs returns the last input of each file in inputs/, ascending.
+func listInputs(l Layout) ([]uint64, error) {
+	var out []uint64
+	err := walkDir(l.Inputs, nil, func(e os.DirEntry) {
+		if digits, ok := strings.CutSuffix(e.Name(), inputsExt); ok {
+			if last, err := strconv.ParseUint(digits, 10, 64); err == nil {
+				out = append(out, last)
+			}
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("recovery: list %s: %w", filepath.Base(l.Inputs), err)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// dropInputs removes the files of inputs/ whose last input drop names.
+func dropInputs(l Layout, drop func(last uint64) bool) error {
+	files, err := listInputs(l)
+	if err != nil {
+		return err
+	}
+	for _, last := range files {
+		if drop(last) {
+			if err := os.Remove(filepath.Join(l.Inputs, strconv.FormatUint(last, 10)+inputsExt)); err != nil {
+				return fmt.Errorf("recovery: remove inputs: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
 // fresh starts a domain that has committed nothing. After a rollback to
 // genesis, or one that was cut short, the STF worker still has its old
 // state.
@@ -193,8 +265,18 @@ func (s *STF) catchUp(l Layout, pos Position) error {
 		}
 		records = append(records, rec)
 	}
+	files, err := listInputs(l)
+	if err != nil {
+		return err
+	}
+	var inputs []string
+	for _, last := range files {
+		if (s.at.MomentumHeight == 0 || last > s.at.LastInputSeq) && last <= pos.LastInputSeq {
+			inputs = append(inputs, filepath.Join(l.Inputs, strconv.FormatUint(last, 10)+inputsExt))
+		}
+	}
 	enter(fmt.Sprintf("CATCH_UP %d batches", len(records)))
-	root, err := s.CatchUp(s.at, records)
+	root, err := s.CatchUp(s.at, records, inputs)
 	if err != nil {
 		return err
 	}
@@ -251,18 +333,17 @@ func (s *STF) rollback(cfg Config, forkParent uint64) (Ready, error) {
 // NextAnchor returns the newest position the STF worker's anchor may
 // move to, and false when that is where it is: one at or below the
 // momentum height deep, all of whose batches are among the first accepted
-// ones. The caller takes for deep a momentum ConfirmationDepth below the
-// last one it consumed, and for accepted how many batches Settlement had
-// accepted in the state of that momentum, as this executor has them.
+// ones. deep is the height of Deep, and accepted is how many batches
+// Settlement had accepted in the state of that momentum, as this executor
+// has them.
 //
-// The STF worker cannot return to a root before its anchor. The executor
-// consumes a momentum when it is ConfirmationDepth deep, so what the
-// anchor rests on, its inputs and that its batches are accepted, is twice
-// as deep. A deeper reorg ends in a rollback to genesis, or in a halt when
-// only an acceptance is gone.
-//
-// A batch that is not accepted can be cut anew, and a position after it
-// is then gone.
+// The STF worker cannot return to a root before its anchor, and a batch
+// that is not accepted can be cut anew. A rollback from the cursor goes
+// back to deep at most, so what the anchor rests on, its inputs and that
+// its batches are accepted, outlives one. The rollback can move the cursor
+// back far below the fork parent. Another reorg before the cursor is where
+// it was can then take back either, which ends in a rollback to genesis
+// or, when only an acceptance is gone, in a halt.
 func (s *STF) NextAnchor(l Layout, deep, accepted uint64) (Position, bool, error) {
 	j, _, err := readSTFJournal(l)
 	if err != nil {
@@ -277,20 +358,36 @@ func (s *STF) NextAnchor(l Layout, deep, accepted uint64) (Position, bool, error
 	return to, to != s.at, nil
 }
 
-// PositionBelow is the newest position since the anchor at or below the
-// momentum height deep.
-func (s *STF) PositionBelow(l Layout, deep uint64) (Position, bool, error) {
-	j, _, err := readSTFJournal(l)
-	if err != nil {
-		return Position{}, false, err
+// Deep is a momentum that no rollback from the cursor's position pos goes
+// below, ConfirmationDepth or more under it. A rollback goes back to a
+// momentum of the window or not at all, so the window's lowest is one. That
+// can be further down when ConfirmationDepth was lowered since. When the
+// window is short, as after a rollback, it is the newest committed
+// position's momentum that is deep enough. Deep returns false when there is
+// none.
+func (s *STF) Deep(cfg Config, pos Position) (MomentumRef, bool, error) {
+	if pos.MomentumHeight <= cfg.ConfirmationDepth {
+		return MomentumRef{}, false, nil
 	}
-	var at Position
+	height := pos.MomentumHeight - cfg.ConfirmationDepth
+	window, err := anchoredWindow(cfg.Layout, pos)
+	if err != nil {
+		return MomentumRef{}, false, err
+	}
+	if window[0].Height <= height {
+		return window[0], true, nil
+	}
+	j, _, err := readSTFJournal(cfg.Layout)
+	if err != nil {
+		return MomentumRef{}, false, err
+	}
+	var at MomentumRef
 	for _, p := range j.Positions {
-		if p.MomentumHeight <= deep {
-			at = p
+		if p.MomentumHeight <= height {
+			at = MomentumRef{Height: p.MomentumHeight, Hash: p.MomentumHash}
 		}
 	}
-	return at, at.MomentumHeight != 0, nil
+	return at, at.Height != 0, nil
 }
 
 // Anchored is how many batches the STF worker's anchor holds. None of
@@ -320,7 +417,7 @@ func (s *STF) MoveAnchor(l Layout, to Position, accept func() error) error {
 		return err
 	}
 	s.at = to
-	return nil
+	return dropInputs(l, func(last uint64) bool { return last <= to.LastInputSeq })
 }
 
 // keepFrom takes the records from batch id up out of those a prune

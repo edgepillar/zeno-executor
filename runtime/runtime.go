@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -295,9 +296,10 @@ func (r *Runtime) Run(ctx context.Context) error {
 		rcfg.STF = &recovery.STF{
 			Genesis: stf.Genesis(),
 			Anchor:  stf.Anchor(),
-			CatchUp: func(from recovery.Position, records []recovery.BatchRecord) (types.Hash, error) {
-				return r.cfg.catchUp(stf, executor, bundles, receipts, from, records)
+			CatchUp: func(from recovery.Position, records []recovery.BatchRecord, inputs []string) (types.Hash, error) {
+				return r.cfg.catchUp(stf, executor, bundles, receipts, from, records, inputs)
 			},
+			WriteInputs: func(w io.Writer, from, last uint64) error { return stf.WriteInputs(w, from, last) },
 			StartOver: func() (types.Hash, error) {
 				stf.Close()
 				if err := os.RemoveAll(layout.State); err != nil {

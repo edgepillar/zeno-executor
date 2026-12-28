@@ -2,6 +2,10 @@ package recovery
 
 import (
 	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/common/types"
@@ -17,11 +21,36 @@ func stfPosition(height, batches uint64) Position {
 	}
 }
 
+// bases are the names of paths.
+func bases(paths []string) (out []string) {
+	for _, p := range paths {
+		out = append(out, filepath.Base(p))
+	}
+	return out
+}
+
+// filesBetween names the files of the inputs from one stfPosition to
+// another, when each momentum with a position had a commit.
+func filesBetween(from, to Position) (out []string) {
+	for _, p := range journaled {
+		if p.LastInputSeq > from.LastInputSeq && p.LastInputSeq <= to.LastInputSeq {
+			out = append(out, fmt.Sprint(p.LastInputSeq)+inputsExt)
+		}
+	}
+	return out
+}
+
+// journaled are the positions of TestMoveAnchorSurvivesACrash.
+var journaled = []Position{stfPosition(1, 1), stfPosition(3, 2), stfPosition(5, 4)}
+
 // caughtUp is an STF whose CatchUp reaches want from wherever it starts,
 // and notes where that was.
 func caughtUp(anchor types.Hash, want Position, from *Position) *STF {
-	return &STF{Genesis: types.Hash{1}, Anchor: anchor, CatchUp: func(at Position, records []BatchRecord) (types.Hash, error) {
+	return &STF{Genesis: types.Hash{1}, Anchor: anchor, CatchUp: func(at Position, records []BatchRecord, inputs []string) (types.Hash, error) {
 		*from = at
+		if got := fmt.Sprint(bases(inputs)); got != fmt.Sprint(filesBetween(at, want)) {
+			return types.Hash{}, fmt.Errorf("input files %s", got)
+		}
 		if uint64(len(records)) != want.NextBatchID-at.NextBatchID {
 			return types.Hash{}, errors.New("other records")
 		}
@@ -42,10 +71,27 @@ func TestMoveAnchorSurvivesACrash(t *testing.T) {
 	if err := s.fresh(l, spec); err != nil {
 		t.Fatal(err)
 	}
-	positions := []Position{stfPosition(1, 1), stfPosition(3, 2), stfPosition(5, 4)}
+	positions := journaled
+	s.WriteInputs = func(w io.Writer, from, last uint64) error {
+		_, err := fmt.Fprintf(w, "%d to %d", from, last)
+		return err
+	}
+	var last Position
 	for _, p := range positions {
+		if err := s.writeInputs(l, last, p); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.writeInputs(l, p, p); err != nil { // a commit without a new input
+			t.Fatal(err)
+		}
 		if err := addPosition(l, p); err != nil {
 			t.Fatal(err)
+		}
+		last = p
+	}
+	for name, want := range map[string]string{"10.jsonl": "0 to 10", "30.jsonl": "11 to 30", "50.jsonl": "31 to 50"} {
+		if got, err := os.ReadFile(filepath.Join(l.Inputs, name)); err != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v, want %q", name, got, err, want)
 		}
 	}
 	for id := range uint64(4) {
@@ -75,6 +121,9 @@ func TestMoveAnchorSurvivesACrash(t *testing.T) {
 			t.Fatal(err)
 		}
 		before = to
+		if files, err := listInputs(l); err != nil || len(files) == 0 || files[0] <= to.LastInputSeq {
+			t.Fatalf("files %v, %v with the anchor at input %d", files, err, to.LastInputSeq)
+		}
 	}
 
 	var from Position
@@ -125,12 +174,35 @@ func TestNextAnchor(t *testing.T) {
 			t.Errorf("%s: NextAnchor = %+v, %v, %v, want height %d", tc.name, to, ok, err, tc.want)
 		}
 	}
-	for deep, want := range map[uint64]uint64{0: 0, 1: 1, 2: 1, 8: 5, 9: 9, 20: 9} {
-		p, ok, err := (&STF{}).PositionBelow(l, deep)
-		if err != nil || ok != (want != 0) || p.MomentumHeight != want {
-			t.Errorf("PositionBelow(%d) = %+v, %v, %v, want height %d", deep, p, ok, err, want)
+
+	// Without a window that ends at the cursor, only positions are known.
+	cfg := Config{Layout: l, ConfirmationDepth: 2}
+	deep := func(name string, cursor, want uint64, hash types.Hash) {
+		t.Helper()
+		m, ok, err := (&STF{}).Deep(cfg, stfPosition(cursor, 9))
+		if err != nil || ok != (want != 0) || m.Height != want || ok && m.Hash != hash {
+			t.Errorf("%s: Deep from height %d = %+v, %v, %v, want height %d", name, cursor, m, ok, err, want)
 		}
 	}
+	for cursor, want := range map[uint64]uint64{1: 0, 2: 0, 3: 1, 4: 1, 9: 5, 10: 5, 11: 9} {
+		deep("no window", cursor, want, types.Hash{0xAA, byte(want)})
+	}
+	var window []MomentumRef
+	for h := uint64(7); h <= 9; h++ {
+		window = append(window, MomentumRef{Height: h, Hash: types.Hash{0xAA, byte(h)}})
+	}
+	if err := writeMomentumWindow(l, window); err != nil {
+		t.Fatal(err)
+	}
+	deep("in the window", 9, 7, types.Hash{0xAA, 7})
+	cfg.ConfirmationDepth = 1
+	deep("the window of a larger depth", 9, 7, types.Hash{0xAA, 7})
+	cfg.ConfirmationDepth = 2
+	deep("window of another cursor", 10, 5, types.Hash{0xAA, 5})
+	if err := writeMomentumWindow(l, window[1:]); err != nil {
+		t.Fatal(err)
+	}
+	deep("short window", 9, 5, types.Hash{0xAA, 5})
 }
 
 // TestRollbackBelowTheAnchorStartsOver rolls back to a fork parent below

@@ -107,6 +107,10 @@ type stfWorld struct {
 	version map[uint64]uint64 // how many reorgs each height went through
 	reads   atomic.Int64      // of caps
 
+	// kept is the lowest height whose state the node has. A start moves it
+	// up to just below the cursor.
+	kept atomic.Uint64
+
 	mu       sync.Mutex
 	frontier uint64
 	depth    uint64
@@ -128,7 +132,18 @@ func (w *stfWorld) DetailedMomentumsByHeight(height, count uint64) ([]*nom.Detai
 	return w.moms[from:min(from+count, uint64(len(w.moms)))], nil
 }
 
+// has fails when the node has dropped the state at height.
+func (w *stfWorld) has(height uint64) error {
+	if kept := w.kept.Load(); height < kept {
+		return fmt.Errorf("the node has no state at height %d, only from %d on", height, kept)
+	}
+	return nil
+}
+
 func (w *stfWorld) Assignment(_ uint32, height uint64, hash types.Hash, next uint64) ([]ledger.AssignmentEntry, error) {
+	if err := w.has(height); err != nil {
+		return nil, err
+	}
 	if w.moms[height-1].Momentum.Hash != hash {
 		return nil, errors.New("another momentum")
 	}
@@ -136,6 +151,9 @@ func (w *stfWorld) Assignment(_ uint32, height uint64, hash types.Hash, next uin
 }
 
 func (w *stfWorld) RuntimeConfigs(_ uint32, height uint64, _, _ types.Hash) (ledger.RuntimeConfigs, error) {
+	if err := w.has(height); err != nil {
+		return ledger.RuntimeConfigs{}, err
+	}
 	at := func(h uint64) codec.RuntimeConfig {
 		if h < w.change {
 			return w.configs[0]
@@ -162,22 +180,22 @@ func (w *stfWorld) MaxBatchWithdrawals(_ uint32, height uint64, _ types.Hash, as
 // the run.
 type flakyCaps struct{ *stfWorld }
 
-func (f flakyCaps) fails() error {
+func (f flakyCaps) fails(height uint64) error {
 	if n := f.reads.Add(1); n%29 == 28 || n < 600 && n%181 > 177 {
 		return errors.New("the node is away")
 	}
-	return nil
+	return f.has(height)
 }
 
 func (f flakyCaps) MaxBatchWithdrawals(id uint32, height uint64, hash types.Hash, assets []codec.AssetID) ([]codec.U256, error) {
-	if err := f.fails(); err != nil {
+	if err := f.fails(height); err != nil {
 		return nil, err
 	}
 	return f.stfWorld.MaxBatchWithdrawals(id, height, hash, assets)
 }
 
 func (f flakyCaps) ProveCaps(id uint32, height uint64, hash types.Hash, assets []codec.AssetID) (ledger.CapRead, error) {
-	if err := f.fails(); err != nil {
+	if err := f.fails(height); err != nil {
 		return ledger.CapRead{}, err
 	}
 	return f.stfWorld.ProveCaps(id, height, hash, assets)
@@ -221,6 +239,9 @@ func (w *stfWorld) NextBatchID(uint32) (uint64, error) {
 }
 
 func (w *stfWorld) AcceptedAt(_ uint32, height uint64, hash types.Hash) (uint64, error) {
+	if err := w.has(height); err != nil {
+		return 0, err
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if height+w.depth > w.frontier || w.moms[height-1].Momentum.Hash != hash {
@@ -648,6 +669,12 @@ func (r *worldRun) start() {
 	pos, ok, err := recovery.ReadCursor(layout)
 	if err != nil {
 		r.w.t.Fatal(err)
+	}
+	// The next inputs were sent at most three momenta before their receive,
+	// and the first question about Settlement is at the depth.
+	r.w.kept.Store(0)
+	if ok && r.w.onChain(pos) {
+		r.w.kept.Store(pos.MomentumHeight - min(pos.MomentumHeight, r.cfg.ConfirmationDepth))
 	}
 	r.fullNext, _ = r.w.NextBatchID(1)
 	r.fullSeq = pos.LastInputSeq

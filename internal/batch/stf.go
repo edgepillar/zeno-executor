@@ -1,9 +1,17 @@
 package batch
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"slices"
 
 	"github.com/zenon-network/go-zenon/common/trie"
 	"github.com/zenon-network/go-zenon/common/types"
@@ -40,10 +48,15 @@ type STF struct {
 	held map[uint64]heldInput
 }
 
-// heldInput is an input with the chain value before it.
+// heldInput is an input with the chain value before it and, when the STF
+// worker asked for caps, the assets it asked for and the answer. Applied
+// again, the input gets the same answer: the node may no longer have that
+// state.
 type heldInput struct {
 	in     ledger.Input
 	before types.Hash
+	assets []codec.AssetID
+	read   ledger.CapRead
 }
 
 // NewSTF returns the STF of domainID over worker. Its state is the
@@ -107,12 +120,18 @@ func (s *STF) begin(id uint64, submitter types.Address) error {
 // apply executes in and returns its record, complete: the STF worker
 // has applied it to the session's state.
 func (s *STF) apply(in ledger.Input) (applied, error) {
+	held := s.held[in.Ctx.GlobalInputIndex]
+	held.in, held.before = in, s.chain
 	out, err := s.worker.Input(in, func(assets []codec.AssetID) (ledger.CapRead, error) {
+		if held.assets != nil && slices.Equal(held.assets, assets) {
+			return held.read, nil
+		}
 		read, err := s.caps.ProveCaps(s.domainID, in.Ctx.MomentumHeight, in.Ctx.MomentumHash, assets)
 		if err != nil {
-			err = fmt.Errorf("%w: domain %d at height %d: %w", ledger.ErrCapRead, s.domainID, in.Ctx.MomentumHeight, err)
+			return read, fmt.Errorf("%w: domain %d at height %d: %w", ledger.ErrCapRead, s.domainID, in.Ctx.MomentumHeight, err)
 		}
-		return read, err
+		held.assets, held.read = assets, read
+		return read, nil
 	})
 	if err != nil {
 		return applied{}, fmt.Errorf("batch: input %d: %w", in.Ctx.GlobalInputIndex, err)
@@ -143,16 +162,16 @@ func (s *STF) apply(in ledger.Input) (applied, error) {
 		return applied{}, fmt.Errorf("batch: input %d: the STF worker's receipt differs from the one its result gives", in.Ctx.GlobalInputIndex)
 	}
 
-	s.held[in.Ctx.GlobalInputIndex] = heldInput{in: in, before: s.chain}
+	s.held[in.Ctx.GlobalInputIndex] = held
 	s.root = rec.postStateRoot
 	s.chain = codec.NextInputChainValue(s.chain, in.Record())
 	return rec, nil
 }
 
 // checkAnswer checks what the STF worker says about an input that starts
-// from root, as far as this process can without the state. It cannot
-// derive the root after the input. A wrong one shows at the next input
-// that reads something, since the proofs have to hold for it.
+// from root, as far as this process can without the state: that every key
+// the input read or wrote had the value it says. It does not derive the
+// root after the input, nor compare that with the input's state diff.
 func checkAnswer(index uint64, root types.Hash, out stfworker.Applied) error {
 	r := out.Result
 	switch {
@@ -174,7 +193,7 @@ func checkAnswer(index uint64, root types.Hash, out stfworker.Applied) error {
 		case codec.WitnessAbsent:
 			ok, err = trie.VerifyAbsenceByPath(root, w.DerivedKey, w.Proof)
 		default:
-			continue // it has only the value's length and hash
+			ok, err = verifyLengthAndHash(root, w)
 		}
 		if err != nil || !ok {
 			return fmt.Errorf("the STF worker's proof of key %x does not hold for root %s: %v", w.DerivedKey, root, err)
@@ -186,6 +205,120 @@ func checkAnswer(index uint64, root types.Hash, out stfworker.Applied) error {
 		}
 	}
 	return nil
+}
+
+// verifyLengthAndHash checks the proof of a key whose witness has the
+// value's length and hash only. Package trie does not export that. But a
+// proof that another key is absent names the leaf its walk ends at by just
+// these three, so this asks about a key whose walk takes the same turns.
+func verifyLengthAndHash(root types.Hash, w codec.WitnessEntry) (bool, error) {
+	const (
+		present, absent = 1, 2 // the first byte of a proof
+		levels          = 1    // where its bitmap of the walk's levels begins
+	)
+	other := w.DerivedKey
+	if len(w.Proof) < levels+len(other) || w.Proof[0] != present {
+		return false, nil
+	}
+	for i := range other {
+		if free := ^w.Proof[levels+i]; free != 0 {
+			other[i] ^= free & -free
+			proof := append([]byte{absent}, w.Proof[levels:]...)
+			proof = append(proof, w.DerivedKey[:]...)
+			proof = binary.BigEndian.AppendUint32(proof, w.ValueLen)
+			return trie.VerifyAbsenceByPath(root, other, append(proof, w.ValueHash[:]...))
+		}
+	}
+	return false, nil // no tree has a walk of 256 levels
+}
+
+// storedInput is a held input in a file.
+type storedInput struct {
+	Input  ledger.Input    `json:"input"`
+	Assets []codec.AssetID `json:"assets,omitempty"`
+	Caps   []byte          `json:"caps,omitempty"` // CapRead.Encode
+}
+
+// WriteInputs writes the held inputs from index from up to index last to
+// w, for a StoredInputs of a later process.
+func (s *STF) WriteInputs(w io.Writer, from, last uint64) error {
+	enc := json.NewEncoder(w)
+	for _, index := range slices.Sorted(maps.Keys(s.held)) {
+		if index < from || index > last {
+			continue
+		}
+		held := s.held[index]
+		out := storedInput{Input: held.in, Assets: held.assets}
+		out.Input.Ctx.Caps = nil // the Go STF's
+		if held.assets != nil {
+			out.Caps = held.read.Encode()
+		}
+		if err := enc.Encode(out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StoredInputs is the InputSource of the inputs in files WriteInputs wrote,
+// one file after the other. It has the caps ready for when the STF worker
+// asks for them.
+type StoredInputs struct {
+	stf   *STF
+	files []string
+	file  *os.File
+	dec   *json.Decoder
+}
+
+// StoredInputs returns the source of what is in files.
+func (s *STF) StoredInputs(files []string) *StoredInputs {
+	return &StoredInputs{stf: s, files: files}
+}
+
+// Next implements InputSource. An error wraps ErrStore when a file could
+// not be read.
+func (s *StoredInputs) Next() (ledger.Input, bool, error) {
+	for {
+		if s.file == nil {
+			if len(s.files) == 0 {
+				return ledger.Input{}, false, nil
+			}
+			f, err := os.Open(s.files[0])
+			if err != nil {
+				return ledger.Input{}, false, fmt.Errorf("%w: %w", ErrStore, err)
+			}
+			s.files, s.file, s.dec = s.files[1:], f, json.NewDecoder(bufio.NewReader(f))
+		}
+		var in storedInput
+		err := s.dec.Decode(&in)
+		if errors.Is(err, io.EOF) {
+			s.Close()
+			continue
+		}
+		var path *fs.PathError
+		if errors.As(err, &path) {
+			return ledger.Input{}, false, fmt.Errorf("%w: %w", ErrStore, err)
+		}
+		if err != nil {
+			return ledger.Input{}, false, fmt.Errorf("batch: a stored input does not decode: %w", err)
+		}
+		if in.Assets != nil {
+			held := heldInput{assets: in.Assets}
+			if held.read, err = ledger.DecodeCapRead(in.Caps, len(in.Assets)); err != nil {
+				return ledger.Input{}, false, fmt.Errorf("batch: the stored caps of input %d: %w", in.Input.Ctx.GlobalInputIndex, err)
+			}
+			s.stf.held[in.Input.Ctx.GlobalInputIndex] = held
+		}
+		return in.Input, true, nil
+	}
+}
+
+// Close closes the file it reads.
+func (s *StoredInputs) Close() {
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
 }
 
 // end ends the session with the last of records and checks what the STF

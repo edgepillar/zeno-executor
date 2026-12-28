@@ -139,7 +139,7 @@ func TestDurableRootFollowsASync(t *testing.T) {
 	cur.mu.Lock()
 	cur.atErr = nil
 	cur.mu.Unlock()
-	// The last consumed momentum is 12, so what is accepted at 10 counts:
+	// The cursor is at momentum 12, so what is accepted at 10 counts:
 	// the batches of the momenta up to 9.
 	l.waitFor("the durable root at batch 8", func() bool { return anchorOf(t, cfg).NextBatchID == 9 })
 	if err := l.stop(); err != nil {
