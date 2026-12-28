@@ -3,7 +3,6 @@ package batch
 import (
 	"bufio"
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -170,8 +169,8 @@ func (s *STF) apply(in ledger.Input) (applied, error) {
 
 // checkAnswer checks what the STF worker says about an input that starts
 // from root, as far as this process can without the state: that every key
-// the input read or wrote had the value it says. It does not derive the
-// root after the input, nor compare that with the input's state diff.
+// the input read or wrote had the value it says, and that its state diff
+// leads to the root it says.
 func checkAnswer(index uint64, root types.Hash, out stfworker.Applied) error {
 	r := out.Result
 	switch {
@@ -182,54 +181,26 @@ func checkAnswer(index uint64, root types.Hash, out stfworker.Applied) error {
 	case out.Receipt.Status != codec.StatusSuccess && r.PostStateRoot != root:
 		return fmt.Errorf("the STF worker's root changes with status %d", out.Receipt.Status)
 	}
+	tree, err := openTree(root, out.Record.Witnesses)
+	if err != nil {
+		return fmt.Errorf("the STF worker's proofs do not hold for root %s: %w", root, err)
+	}
 	witnessed := make(map[trie.Path]bool, len(out.Record.Witnesses))
 	for _, w := range out.Record.Witnesses {
 		witnessed[w.DerivedKey] = true
-		var ok bool
-		var err error
-		switch w.Form {
-		case codec.WitnessValue:
-			ok, err = trie.VerifyProofByPath(root, w.DerivedKey, w.Value, w.Proof)
-		case codec.WitnessAbsent:
-			ok, err = trie.VerifyAbsenceByPath(root, w.DerivedKey, w.Proof)
-		default:
-			ok, err = verifyLengthAndHash(root, w)
-		}
-		if err != nil || !ok {
-			return fmt.Errorf("the STF worker's proof of key %x does not hold for root %s: %v", w.DerivedKey, root, err)
-		}
 	}
 	for _, e := range r.StateDiff {
 		if !witnessed[e.Key] {
 			return fmt.Errorf("the STF worker has no witness for key %x, which the input writes", e.Key)
 		}
-	}
-	return nil
-}
-
-// verifyLengthAndHash checks the proof of a key whose witness has the
-// value's length and hash only. Package trie does not export that. But a
-// proof that another key is absent names the leaf its walk ends at by just
-// these three, so this asks about a key whose walk takes the same turns.
-func verifyLengthAndHash(root types.Hash, w codec.WitnessEntry) (bool, error) {
-	const (
-		present, absent = 1, 2 // the first byte of a proof
-		levels          = 1    // where its bitmap of the walk's levels begins
-	)
-	other := w.DerivedKey
-	if len(w.Proof) < levels+len(other) || w.Proof[0] != present {
-		return false, nil
-	}
-	for i := range other {
-		if free := ^w.Proof[levels+i]; free != 0 {
-			other[i] ^= free & -free
-			proof := append([]byte{absent}, w.Proof[levels:]...)
-			proof = append(proof, w.DerivedKey[:]...)
-			proof = binary.BigEndian.AppendUint32(proof, w.ValueLen)
-			return trie.VerifyAbsenceByPath(root, other, append(proof, w.ValueHash[:]...))
+		if err := tree.write(e.Key, e.Value); err != nil {
+			return fmt.Errorf("write to key %x: %w", e.Key, err)
 		}
 	}
-	return false, nil // no tree has a walk of 256 levels
+	if after := tree.rootHash(); after != r.PostStateRoot {
+		return fmt.Errorf("the STF worker's root after the input is %s, and its state diff leads to %s", r.PostStateRoot, after)
+	}
+	return nil
 }
 
 // storedInput is a held input in a file.

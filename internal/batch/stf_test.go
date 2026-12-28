@@ -44,7 +44,10 @@ func TestCheckAnswer(t *testing.T) {
 		w.Form, w.ValueLen, w.ValueHash, w.Value = codec.WitnessLengthAndHash, uint32(len(w.Value)), types.Hash(sha3.Sum256(w.Value)), nil
 		return w
 	}
-	after := types.Hash{0xAF}
+	after, err := trie.RootOfLeaves([]trie.Path{{1}, {2}, {3}, {4}}, [][]byte{{10}, {20}, {30}, {40}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	answer := func() stfworker.Applied {
 		return stfworker.Applied{
 			Record: codec.BundleInputRecord{GlobalInputIndex: 7, Witnesses: []codec.WitnessEntry{prove(paths[0]), prove(trie.Path{4}), length(paths[2])}},
@@ -67,28 +70,35 @@ func TestCheckAnswer(t *testing.T) {
 		{"another input", func(a *stfworker.Applied) { a.Result.GlobalInputIndex = 8 }, "for input 8"},
 		{"another root before", func(a *stfworker.Applied) { a.Result.PreStateRoot = after }, "starts from root"},
 		{"failed with a change", func(a *stfworker.Applied) { a.Receipt.Status = codec.StatusRevert }, "changes with status"},
-		{"another value read", func(a *stfworker.Applied) { a.Record.Witnesses[0].Value = []byte{11} }, "does not hold"},
+		{"another value read", func(a *stfworker.Applied) { a.Record.Witnesses[0].Value = []byte{11} }, "do not hold"},
 		{"a key said to be absent", func(a *stfworker.Applied) {
 			w := &a.Record.Witnesses[0]
 			w.Form, w.Value = codec.WitnessAbsent, nil
-		}, "does not hold"},
-		{"a proof of another key", func(a *stfworker.Applied) { a.Record.Witnesses[1].DerivedKey = paths[1] }, "does not hold"},
+		}, "do not hold"},
+		{"a proof of another key", func(a *stfworker.Applied) { a.Record.Witnesses[1].DerivedKey = paths[1] }, "do not hold"},
 		{"a damaged proof", func(a *stfworker.Applied) {
 			p := a.Record.Witnesses[0].Proof
 			p[len(p)-1] ^= 1
-		}, "does not hold"},
-		{"another length", func(a *stfworker.Applied) { a.Record.Witnesses[2].ValueLen++ }, "does not hold"},
-		{"another hash", func(a *stfworker.Applied) { a.Record.Witnesses[2].ValueHash[5] ^= 1 }, "does not hold"},
-		{"a length at another key", func(a *stfworker.Applied) { a.Record.Witnesses[2].DerivedKey = paths[0] }, "does not hold"},
-		{"a length of a key that is absent", func(a *stfworker.Applied) { a.Record.Witnesses[2].Proof = prove(trie.Path{4}).Proof }, "does not hold"},
+		}, "do not hold"},
+		{"another length", func(a *stfworker.Applied) { a.Record.Witnesses[2].ValueLen++ }, "do not hold"},
+		{"another hash", func(a *stfworker.Applied) { a.Record.Witnesses[2].ValueHash[5] ^= 1 }, "do not hold"},
+		{"a length at another key", func(a *stfworker.Applied) { a.Record.Witnesses[2].DerivedKey = paths[0] }, "do not hold"},
+		{"a length of a key that is absent", func(a *stfworker.Applied) { a.Record.Witnesses[2].Proof = prove(trie.Path{4}).Proof }, "do not hold"},
 		{"a damaged proof of a length", func(a *stfworker.Applied) {
 			p := a.Record.Witnesses[2].Proof
 			p[len(p)-1] ^= 1
-		}, "does not hold"},
+		}, "do not hold"},
 		{"a proof of a length cut short", func(a *stfworker.Applied) {
 			a.Record.Witnesses[2].Proof = a.Record.Witnesses[2].Proof[:20]
-		}, "does not hold"},
-		{"no proof", func(a *stfworker.Applied) { a.Record.Witnesses[0].Proof = nil }, "does not hold"},
+		}, "do not hold"},
+		{"no proof", func(a *stfworker.Applied) { a.Record.Witnesses[0].Proof = nil }, "do not hold"},
+		{"another root after", func(a *stfworker.Applied) { a.Result.PostStateRoot[31] ^= 1 }, "its state diff leads to"},
+		{"the root before as the one after", func(a *stfworker.Applied) { a.Result.PostStateRoot = root }, "its state diff leads to"},
+		{"another value written", func(a *stfworker.Applied) { a.Result.StateDiff[0].Value = []byte{41} }, "its state diff leads to"},
+		{"a write left out", func(a *stfworker.Applied) { a.Result.StateDiff = nil }, "its state diff leads to"},
+		{"a write too many", func(a *stfworker.Applied) {
+			a.Result.StateDiff = append(a.Result.StateDiff, codec.StateDiffEntry{Key: paths[2]})
+		}, "its state diff leads to"},
 		{"a write without a witness", func(a *stfworker.Applied) { a.Record.Witnesses = a.Record.Witnesses[:1] }, "no witness for key"},
 	} {
 		a := answer()
