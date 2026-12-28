@@ -180,18 +180,8 @@ func LoadConfig(path string) (Config, error) {
 	}
 	for _, kind := range slices.Sorted(maps.Keys(cfg.WorkerBinaries)) {
 		bin := cfg.WorkerBinaries[kind]
-		if !filepath.IsAbs(bin) {
-			return Config{}, fmt.Errorf("%w: workerBinaries[\"%d\"] %q is not absolute", ErrConfig, kind, bin)
-		}
-		fi, err := os.Stat(bin)
-		if err != nil {
-			return Config{}, fmt.Errorf("%w: workerBinaries[\"%d\"]: %w", ErrConfig, kind, err)
-		}
-		if !fi.Mode().IsRegular() {
-			return Config{}, fmt.Errorf("%w: workerBinaries[\"%d\"] %q is not a regular file", ErrConfig, kind, bin)
-		}
-		if fi.Mode().Perm()&0o111 == 0 {
-			return Config{}, fmt.Errorf("%w: workerBinaries[\"%d\"] %q is not executable", ErrConfig, kind, bin)
+		if err := checkProgram(fmt.Sprintf("workerBinaries[\"%d\"]", kind), bin); err != nil {
+			return Config{}, err
 		}
 	}
 	if len(cfg.Workers) == 0 {
@@ -214,8 +204,10 @@ func LoadConfig(path string) (Config, error) {
 		if w.CPULimit < cpuLimitMin || w.CPULimit > cpuLimitMax {
 			return Config{}, fmt.Errorf("%w: workers[%d].cpuLimit %v is outside [%v, %v]", ErrConfig, i, w.CPULimit, cpuLimitMin, cpuLimitMax)
 		}
-		if w.STFWorkerBinary != "" && !filepath.IsAbs(w.STFWorkerBinary) {
-			return Config{}, fmt.Errorf("%w: workers[%d].stfWorkerBinary %q is not an absolute path", ErrConfig, i, w.STFWorkerBinary)
+		if w.STFWorkerBinary != "" {
+			if err := checkProgram(fmt.Sprintf("workers[%d].stfWorkerBinary", i), w.STFWorkerBinary); err != nil {
+				return Config{}, err
+			}
 		}
 	}
 
@@ -228,6 +220,25 @@ func LoadConfig(path string) (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// checkProgram checks that the field name holds the absolute path of a
+// file that can be run.
+func checkProgram(name, bin string) error {
+	if !filepath.IsAbs(bin) {
+		return fmt.Errorf("%w: %s %q is not absolute", ErrConfig, name, bin)
+	}
+	fi, err := os.Stat(bin)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrConfig, name, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s %q is not a regular file", ErrConfig, name, bin)
+	}
+	if fi.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("%w: %s %q is not executable", ErrConfig, name, bin)
+	}
+	return nil
 }
 
 // workerConfig is the channel Config frame for w: w's DomainID and

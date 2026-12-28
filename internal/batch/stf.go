@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/zenon-network/go-zenon/common/trie"
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/domain"
@@ -116,8 +117,8 @@ func (s *STF) apply(in ledger.Input) (applied, error) {
 	if err != nil {
 		return applied{}, fmt.Errorf("batch: input %d: %w", in.Ctx.GlobalInputIndex, err)
 	}
-	if out.Result.PreStateRoot != s.root {
-		return applied{}, fmt.Errorf("batch: input %d starts from root %s, not %s", in.Ctx.GlobalInputIndex, out.Result.PreStateRoot, s.root)
+	if err := checkAnswer(in.Ctx.GlobalInputIndex, s.root, out); err != nil {
+		return applied{}, fmt.Errorf("batch: input %d: %w", in.Ctx.GlobalInputIndex, err)
 	}
 
 	rec, err := rebuild(out.Record, in.Fee, in.Ctx.RuntimeConfig)
@@ -146,6 +147,45 @@ func (s *STF) apply(in ledger.Input) (applied, error) {
 	s.root = rec.postStateRoot
 	s.chain = codec.NextInputChainValue(s.chain, in.Record())
 	return rec, nil
+}
+
+// checkAnswer checks what the STF worker says about an input that starts
+// from root, as far as this process can without the state. It cannot
+// derive the root after the input. A wrong one shows at the next input
+// that reads something, since the proofs have to hold for it.
+func checkAnswer(index uint64, root types.Hash, out stfworker.Applied) error {
+	r := out.Result
+	switch {
+	case r.GlobalInputIndex != index:
+		return fmt.Errorf("the STF worker's result is for input %d", r.GlobalInputIndex)
+	case r.PreStateRoot != root:
+		return fmt.Errorf("the STF worker starts from root %s, not %s", r.PreStateRoot, root)
+	case out.Receipt.Status != codec.StatusSuccess && r.PostStateRoot != root:
+		return fmt.Errorf("the STF worker's root changes with status %d", out.Receipt.Status)
+	}
+	witnessed := make(map[trie.Path]bool, len(out.Record.Witnesses))
+	for _, w := range out.Record.Witnesses {
+		witnessed[w.DerivedKey] = true
+		var ok bool
+		var err error
+		switch w.Form {
+		case codec.WitnessValue:
+			ok, err = trie.VerifyProofByPath(root, w.DerivedKey, w.Value, w.Proof)
+		case codec.WitnessAbsent:
+			ok, err = trie.VerifyAbsenceByPath(root, w.DerivedKey, w.Proof)
+		default:
+			continue // it has only the value's length and hash
+		}
+		if err != nil || !ok {
+			return fmt.Errorf("the STF worker's proof of key %x does not hold for root %s: %v", w.DerivedKey, root, err)
+		}
+	}
+	for _, e := range r.StateDiff {
+		if !witnessed[e.Key] {
+			return fmt.Errorf("the STF worker has no witness for key %x, which the input writes", e.Key)
+		}
+	}
+	return nil
 }
 
 // end ends the session with the last of records and checks what the STF
@@ -188,8 +228,9 @@ func (s *STF) end(records []applied, b codec.BatchCommitment) error {
 }
 
 // again applies the held inputs records names, from the root the first
-// of them starts from, in a session of batch id.
-func (s *STF) again(id uint64, submitter types.Address, records []Record) ([]applied, error) {
+// of them starts from, in a session of batch id. It calls progress, when
+// it is set, after each.
+func (s *STF) again(id uint64, submitter types.Address, records []Record, progress func(uint64)) ([]applied, error) {
 	first, ok := s.held[records[0].Index()]
 	if !ok {
 		return nil, fmt.Errorf("batch %d: input %d is not held", id, records[0].Index())
@@ -212,6 +253,9 @@ func (s *STF) again(id uint64, submitter types.Address, records []Record) ([]app
 			return nil, fmt.Errorf("batch %d: input %d has another result than before", id, r.Index())
 		}
 		out[i] = rec
+		if progress != nil {
+			progress(r.Index())
+		}
 	}
 	return out, nil
 }

@@ -152,7 +152,7 @@ func (d *Driver) Assemble(id uint64, records []Record) (Batch, error) {
 	d.batchID = id
 	if d.cfg.STF != nil && len(records) > 0 {
 		var err error
-		if applieds, err = d.cfg.STF.again(id, d.cfg.ExecutorID, records); err != nil {
+		if applieds, err = d.cfg.STF.again(id, d.cfg.ExecutorID, records, d.cfg.OnApplied); err != nil {
 			return Batch{}, err
 		}
 	}
@@ -178,7 +178,7 @@ func (d *Driver) Resume(id uint64, open []Record) error {
 	d.open = nil
 	if d.cfg.STF != nil && len(open) > 0 {
 		var err error
-		d.open, err = d.cfg.STF.again(id, d.cfg.ExecutorID, open)
+		d.open, err = d.cfg.STF.again(id, d.cfg.ExecutorID, open, d.cfg.OnApplied)
 		return err
 	}
 	for _, r := range open {

@@ -128,11 +128,6 @@ type loop struct {
 	// asked is what acceptStep last looked for a batch with, so that it
 	// reads the records once per change.
 	asked acceptKey
-	// view is a height the last read of the accepted entries was at or
-	// below, and viewed that height for each matched batch. Both are kept
-	// only with an STF worker.
-	view   uint64
-	viewed map[uint64]uint64
 	// heightRead is the consumed momentum height at which follow last
 	// read nextBatchId. idle is set when the last pass built no batch.
 	heightRead uint64
@@ -401,7 +396,6 @@ func (l *loop) run(ctx context.Context, rdy recovery.Ready) error {
 				l.accepted = l.accepted[1:]
 				l.recheck = true
 				l.checked = id + 1
-				l.matched(id)
 			}
 			if l.verify {
 				if err := l.checkAnchor(b); err != nil {
@@ -436,7 +430,7 @@ func (l *loop) acceptedFor(id uint64) (*definition.BatchEntry, error) {
 	if id >= l.chainNext && !l.recheck {
 		return nil, nil
 	}
-	next, entries, err := l.acceptedEntries(id)
+	next, entries, err := l.cfg.Cursor.AcceptedEntries(l.cfg.DomainID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -737,7 +731,7 @@ func (l *loop) follow() error {
 	}
 
 	for first := true; first || (l.checked < own && l.checked < l.chainNext); first = false {
-		next, entries, err := l.acceptedEntries(l.checked)
+		next, entries, err := l.cfg.Cursor.AcceptedEntries(l.cfg.DomainID, l.checked)
 		if err != nil {
 			return sourceErr(err)
 		}
@@ -755,7 +749,6 @@ func (l *loop) follow() error {
 			}
 			err = settlement.EntryMatches(e, b.c)
 			if err == nil {
-				l.matched(l.checked)
 				l.checked++
 				continue
 			}
@@ -960,7 +953,7 @@ func (l *loop) recut(k uint64, entries []*definition.BatchEntry) error {
 	id, win, openSet := k, entries, false
 	for {
 		if len(win) == 0 && id < l.chainNext {
-			next, fetched, err := l.acceptedEntries(id)
+			next, fetched, err := l.cfg.Cursor.AcceptedEntries(l.cfg.DomainID, id)
 			if err != nil {
 				return sourceErr(err)
 			}
@@ -992,7 +985,6 @@ func (l *loop) recut(k uint64, entries []*definition.BatchEntry) error {
 			return l.misaligned(id, err)
 		}
 		out = append(out, built{c: b.Commitment, fees: b.Fees})
-		l.matched(id)
 		id++
 		win = win[1:]
 	}

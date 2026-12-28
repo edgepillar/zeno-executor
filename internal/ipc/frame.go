@@ -35,6 +35,9 @@
 //     ordinal NextOrdinal+i.
 //   - CapRequest is answered by Cap or by SourceError. Cap carries one amount per requested
 //     asset, in request order.
+//   - AcceptedAtRequest is answered by Cursor or by SourceError. Its Cursor
+//     is of the state at the momentum the request names, and says nothing
+//     about the highest nextBatchId the supervisor has read.
 //   - CapProofRequest is answered by CapProofs or by SourceError, as
 //     CapRequest is by Cap. A worker with an STF worker sends it in the
 //     place of CapRequest.

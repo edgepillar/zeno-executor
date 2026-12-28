@@ -63,7 +63,7 @@ func run() int {
 		Anchors:     settlement.NewAnchorSource(reader, cfg.ConfirmationDepth),
 		Assignments: reader,
 		Caps:        supervisor.NewCapCache(reader),
-		CapProofs:   reader,
+		STF:         reader,
 		Records:     reader,
 		Ready:       ready,
 		Node:        client,

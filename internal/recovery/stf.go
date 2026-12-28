@@ -47,9 +47,12 @@ var ErrTransient = errors.New("recovery: transient")
 // or still at Before. Both are zero at genesis. Positions are the
 // committed positions from Before on, oldest first.
 type stfJournal struct {
-	Anchor    Position   `json:"anchor"`
-	Before    Position   `json:"before"`
-	Positions []Position `json:"positions"`
+	// STFSpecHash is the state-transition function that made the state,
+	// as every snapshot of the Go STF names it.
+	STFSpecHash types.Hash `json:"stfSpecHash"`
+	Anchor      Position   `json:"anchor"`
+	Before      Position   `json:"before"`
+	Positions   []Position `json:"positions"`
 }
 
 // maxJournalSize bounds stf.json. A position takes about 600 bytes, and
@@ -67,7 +70,7 @@ func readSTFJournal(l Layout) (stfJournal, bool, error) {
 
 func writeSTFJournal(l Layout, j stfJournal) error {
 	if err := writeJSON(l.STF, j, privateFileMode); err != nil {
-		return fmt.Errorf("recovery: write %s: %w", filepath.Base(l.STF), err)
+		return fmt.Errorf("%w: write %s: %w", ErrTransient, filepath.Base(l.STF), err)
 	}
 	return nil
 }
@@ -120,7 +123,7 @@ func prunePositions(l Layout, pos Position) error {
 // fresh starts a domain that has committed nothing. After a rollback to
 // genesis, or one that was cut short, the STF worker still has its old
 // state.
-func (s *STF) fresh(l Layout) error {
+func (s *STF) fresh(l Layout, spec types.Hash) error {
 	if s.Anchor != s.Genesis && s.StartOver != nil {
 		enter("the STF worker starts over")
 		root, err := s.StartOver()
@@ -133,7 +136,7 @@ func (s *STF) fresh(l Layout) error {
 		return halted("nothing is committed and the STF worker is at root %s: "+resyncRemedy, s.Anchor, l.Root)
 	}
 	s.at = Position{}
-	return writeSTFJournal(l, stfJournal{})
+	return writeSTFJournal(l, stfJournal{STFSpecHash: spec})
 }
 
 // rootAt is the STF worker's root at the position p of its anchor.
@@ -146,7 +149,7 @@ func (s *STF) rootAt(p Position) types.Hash {
 
 // locate finds the position the STF worker's anchor stands for. A root
 // alone does not say it: a state can come back.
-func (s *STF) locate(l Layout) (stfJournal, error) {
+func (s *STF) locate(l Layout, spec types.Hash) (stfJournal, error) {
 	j, ok, err := readSTFJournal(l)
 	if err != nil {
 		return stfJournal{}, err
@@ -154,6 +157,8 @@ func (s *STF) locate(l Layout) (stfJournal, error) {
 	switch {
 	case !ok:
 		return stfJournal{}, halted("the domain directory has no %s, so a Go STF built its state: "+resyncRemedy, filepath.Base(l.STF), l.Root)
+	case j.STFSpecHash != spec:
+		return stfJournal{}, halted("the STF worker's state is of stfSpecHash %s, not %s", j.STFSpecHash, spec)
 	case s.Anchor == s.rootAt(j.Anchor):
 		s.at = j.Anchor
 	case s.Anchor == s.rootAt(j.Before):
@@ -166,8 +171,8 @@ func (s *STF) locate(l Layout) (stfJournal, error) {
 
 // restore brings the STF worker from its anchor to the committed
 // position pos.
-func (s *STF) restore(l Layout, pos Position) error {
-	if _, err := s.locate(l); err != nil {
+func (s *STF) restore(l Layout, spec types.Hash, pos Position) error {
+	if _, err := s.locate(l, spec); err != nil {
 		return err
 	}
 	return s.catchUp(l, pos)
@@ -200,13 +205,12 @@ func (s *STF) catchUp(l Layout, pos Position) error {
 }
 
 // rollback is Rollback with an STF worker. The STF worker has no state
-// before its anchor. NextAnchor sees to it that a reorg does not go below
-// that, but a second one before the domain is back where it was can. The
-// domain then goes back to genesis, as it does when no snapshot of the Go
-// STF is old enough.
+// before its anchor. A reorg that goes below that is deeper than
+// NextAnchor allows for, and takes the domain back to genesis, as it does
+// when no snapshot of the Go STF is old enough.
 func (s *STF) rollback(cfg Config, forkParent uint64) (Ready, error) {
 	l := cfg.Layout
-	j, err := s.locate(l)
+	j, err := s.locate(l, cfg.STFSpecHash)
 	if err != nil {
 		return Ready{}, err
 	}
@@ -228,7 +232,7 @@ func (s *STF) rollback(cfg Config, forkParent uint64) (Ready, error) {
 		if err := PruneAbove(l, Position{}, cfg.progress(0)); err != nil {
 			return Ready{}, err
 		}
-		return Ready{Fresh: true}, s.fresh(l)
+		return Ready{Fresh: true}, s.fresh(l, cfg.STFSpecHash)
 	}
 	enter(fmt.Sprintf("ROLLBACK to momentum height %d", to.MomentumHeight))
 	if err := s.catchUp(l, to); err != nil {
@@ -245,37 +249,48 @@ func (s *STF) rollback(cfg Config, forkParent uint64) (Ready, error) {
 }
 
 // NextAnchor returns the newest position the STF worker's anchor may
-// move to while the cursor is pos, and false when that is where it is.
-// accepted returns how many batches are known to have been accepted at or
-// below a momentum height, as this executor has them.
+// move to, and false when that is where it is: one at or below the
+// momentum height deep, all of whose batches are among the first accepted
+// ones. The caller takes for deep a momentum ConfirmationDepth below the
+// last one it consumed, and for accepted how many batches Settlement had
+// accepted in the state of that momentum, as this executor has them.
 //
-// An operator can roll the domain back from a reorg to a fork parent up
-// to ConfirmationDepth momenta below the cursor (Rollback). The STF
-// worker cannot return to a root before its anchor, and the reorg can
-// take back that a batch was accepted. So the anchor, and the acceptance
-// of its batches, must be that far below the cursor. That holds for one
-// reorg. After its rollback the cursor is lower, and another reorg before
-// it is back can go below the anchor. The rollback then goes to genesis,
-// and a domain that finds such an acceptance gone without one halts.
+// The STF worker cannot return to a root before its anchor. The executor
+// consumes a momentum when it is ConfirmationDepth deep, so what the
+// anchor rests on, its inputs and that its batches are accepted, is twice
+// as deep. A deeper reorg ends in a rollback to genesis, or in a halt when
+// only an acceptance is gone.
 //
-// All batches of the anchor must be accepted: one that is not can be cut
-// anew, and its position is then gone.
-func (s *STF) NextAnchor(cfg Config, pos Position, accepted func(height uint64) uint64) (Position, bool, error) {
-	if pos.MomentumHeight <= cfg.ConfirmationDepth {
-		return s.at, false, nil
-	}
-	j, _, err := readSTFJournal(cfg.Layout)
+// A batch that is not accepted can be cut anew, and a position after it
+// is then gone.
+func (s *STF) NextAnchor(l Layout, deep, accepted uint64) (Position, bool, error) {
+	j, _, err := readSTFJournal(l)
 	if err != nil {
 		return Position{}, false, err
 	}
-	deep := pos.MomentumHeight - cfg.ConfirmationDepth
-	next, to := accepted(deep), s.at
+	to := s.at
 	for _, p := range j.Positions {
-		if p.MomentumHeight <= deep && p.NextBatchID <= next && p.MomentumHeight > to.MomentumHeight {
+		if p.MomentumHeight <= deep && p.NextBatchID <= accepted && p.MomentumHeight > to.MomentumHeight {
 			to = p
 		}
 	}
 	return to, to != s.at, nil
+}
+
+// PositionBelow is the newest position since the anchor at or below the
+// momentum height deep.
+func (s *STF) PositionBelow(l Layout, deep uint64) (Position, bool, error) {
+	j, _, err := readSTFJournal(l)
+	if err != nil {
+		return Position{}, false, err
+	}
+	var at Position
+	for _, p := range j.Positions {
+		if p.MomentumHeight <= deep {
+			at = p
+		}
+	}
+	return at, at.MomentumHeight != 0, nil
 }
 
 // Anchored is how many batches the STF worker's anchor holds. None of

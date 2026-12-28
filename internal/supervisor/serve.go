@@ -106,6 +106,14 @@ type RecordSource interface {
 	DomainRecordAt(domainID uint32, height uint64, hash types.Hash) (*definition.DomainRecord, bool, error)
 }
 
+// STFSource answers what only a worker with an STF worker asks.
+type STFSource interface {
+	ledger.CapProver
+	// AcceptedAt returns the domain's nextBatchId in Settlement's state at
+	// the momentum (height, hash).
+	AcceptedAt(domainID uint32, height uint64, hash types.Hash) (uint64, error)
+}
+
 // Sources is what serve reads to answer a worker's requests. Run also reads it: it calls Ready
 // before starting any worker.
 type Sources struct {
@@ -115,8 +123,8 @@ type Sources struct {
 	Assignments ledger.AssignmentSource
 	// Caps is required once a worker sends a CapRequest.
 	Caps ledger.CapSource
-	// CapProofs is required once a worker sends a CapProofRequest.
-	CapProofs ledger.CapProver
+	// STF is required once a worker runs on an STF worker.
+	STF STFSource
 	// Records is required once a worker sends a RuntimeConfigRequest.
 	Records RecordSource
 	Ready   func(ctx context.Context) bool // nil: Run starts workers without waiting
@@ -315,7 +323,7 @@ func serve(conn io.ReadWriter, w WorkerConfig, executor types.Address, src Sourc
 		}
 
 		switch m.(type) {
-		case ipc.FrontierRequest, ipc.AnchorRequest, ipc.AssignmentRequest, ipc.CapRequest, ipc.CapProofRequest, ipc.MomentaRequest, ipc.CursorRequest, ipc.AcceptedRequest, ipc.RuntimeConfigRequest:
+		case ipc.FrontierRequest, ipc.AnchorRequest, ipc.AssignmentRequest, ipc.CapRequest, ipc.CapProofRequest, ipc.AcceptedAtRequest, ipc.MomentaRequest, ipc.CursorRequest, ipc.AcceptedRequest, ipc.RuntimeConfigRequest:
 			waitRequest(st)
 			if err := settleOwed(src, st); err != nil {
 				return err
@@ -366,6 +374,11 @@ func serve(conn io.ReadWriter, w WorkerConfig, executor types.Address, src Sourc
 
 		case ipc.CapProofRequest:
 			if !serveCapProofs(rc, v, w, src) {
+				return nil
+			}
+
+		case ipc.AcceptedAtRequest:
+			if !serveAcceptedAt(rc, v, w, src) {
 				return nil
 			}
 
@@ -560,9 +573,19 @@ func serveCap(conn io.ReadWriter, v ipc.CapRequest, w WorkerConfig, src Sources)
 	return ipc.WriteMessage(conn, ipc.Cap{Amounts: amounts}) == nil
 }
 
+// serveAcceptedAt answers an AcceptedAtRequest for w's own domain. It
+// returns false when the reply write failed.
+func serveAcceptedAt(conn io.ReadWriter, v ipc.AcceptedAtRequest, w WorkerConfig, src Sources) bool {
+	next, err := src.STF.AcceptedAt(w.DomainID, v.Height, v.Hash)
+	if err != nil {
+		return ipc.WriteMessage(conn, sourceError(err)) == nil
+	}
+	return ipc.WriteMessage(conn, ipc.Cursor{NextBatchID: next}) == nil
+}
+
 // serveCapProofs is serveCap for a CapProofRequest.
 func serveCapProofs(conn io.ReadWriter, v ipc.CapProofRequest, w WorkerConfig, src Sources) bool {
-	read, err := src.CapProofs.ProveCaps(w.DomainID, v.Height, v.Hash, v.Assets)
+	read, err := src.STF.ProveCaps(w.DomainID, v.Height, v.Hash, v.Assets)
 	if err != nil {
 		return ipc.WriteMessage(conn, sourceError(err)) == nil
 	}

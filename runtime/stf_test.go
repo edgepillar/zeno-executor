@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"testing"
 
@@ -71,6 +72,9 @@ func TestSecondReorgBelowTheDurableRoot(t *testing.T) {
 		entries = append(entries, e)
 	}
 	cur.accept(1, entries)
+	cur.mu.Lock()
+	cur.at = []uint64{11}
+	cur.mu.Unlock()
 	src.set(first, 11+cfg.ConfirmationDepth)
 	for range 3 {
 		l.settle()
@@ -108,4 +112,46 @@ func TestSecondReorgBelowTheDurableRoot(t *testing.T) {
 		t.Fatalf("Run after the re-sync: %v", err)
 	}
 	requireExactRecord(t, cfg, 0, foreign[0])
+}
+
+// TestDurableRootFollowsASync starts a new executor on a chain whose
+// batches were accepted long ago, each one momentum after its last input.
+// Its STF worker's durable root moves along with the sync, also when the
+// domain has nothing new after it, and a read that fails only delays it.
+func TestDurableRootFollowsASync(t *testing.T) {
+	if !onSTF() {
+		t.Skip("STF_WORKER names no STF worker")
+	}
+	nat := naturalPerMomentum(t)
+	lowerCommitInterval(t, 1) // a commit per batch
+	src := &chainSource{}
+	src.set(variedChain(15), 14)
+	cfg, cur, _ := resyncConfig(t, src, nat, 0)
+	for id := range nat {
+		cur.at = append(cur.at, uint64(id)+2)
+	}
+	cur.atErr = errors.New("the node is away")
+	l := startRun(t, cfg, src, scriptDomain{})
+	waitNextBatchID(t, cfg, 12)
+	if a := anchorOf(t, cfg); a.MomentumHeight != 0 {
+		t.Fatalf("the durable root moved to height %d without an answer", a.MomentumHeight)
+	}
+	cur.mu.Lock()
+	cur.atErr = nil
+	cur.mu.Unlock()
+	// The last consumed momentum is 12, so what is accepted at 10 counts:
+	// the batches of the momenta up to 9.
+	l.waitFor("the durable root at batch 8", func() bool { return anchorOf(t, cfg).NextBatchID == 9 })
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// The next start applies the three batches after it and asks at the
+	// momentum of a committed position.
+	l = startRun(t, cfg, src, scriptDomain{})
+	src.set(variedChain(15), 15)
+	l.waitFor("the durable root at batch 9", func() bool { return anchorOf(t, cfg).NextBatchID == 10 })
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run after a restart: %v", err)
+	}
 }

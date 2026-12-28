@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -66,14 +67,22 @@ const (
 )
 
 var (
-	// ErrGone reports that the STF worker ended or broke the protocol.
-	// The domain worker treats it as its own failure and exits, and the
-	// supervisor's restart rules apply to the pair. It is not a halt.
+	// ErrGone reports that the STF worker ended. The domain worker treats
+	// it as its own failure and exits, and the supervisor's restart rules
+	// apply to the pair. It is not a halt.
 	ErrGone = errors.New("stfworker: the STF worker is gone")
-	// ErrFault is a consistency fault the STF worker reported: a batch
-	// it cannot apply, or a root it does not hold.
+	// ErrFault is a consistency fault: the STF worker reported a batch it
+	// cannot apply or a root it does not hold, or it answered what this
+	// side does not understand. Another start would not change that.
 	ErrFault = errors.New("stfworker: consistency fault")
+	// ErrRefused reports an STF worker that cannot be started with this
+	// configuration: there is no such program, or it refuses the network
+	// or the state it finds.
+	ErrRefused = errors.New("stfworker: refused")
 )
+
+// exitRefused is the STF worker's exit status for what it refuses.
+const exitRefused = 78
 
 // Config starts one STF worker.
 type Config struct {
@@ -112,10 +121,10 @@ func Start(cfg Config) (*Worker, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stfworker: %w", err)
 	}
-	defer theirs.Close()
 	conn, err := net.FileConn(ours)
 	_ = ours.Close()
 	if err != nil {
+		_ = theirs.Close()
 		return nil, fmt.Errorf("stfworker: %w", err)
 	}
 	cmd := &exec.Cmd{
@@ -127,8 +136,15 @@ func Start(cfg Config) (*Worker, error) {
 		Stderr:     os.Stderr,
 		ExtraFiles: []*os.File{theirs},
 	}
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	// As long as this process holds the STF worker's end too, it does not
+	// hear of its end.
+	_ = theirs.Close()
+	if err != nil {
 		_ = conn.Close()
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+			return nil, fmt.Errorf("%w: start: %w", ErrRefused, err)
+		}
 		return nil, fmt.Errorf("stfworker: start: %w", err)
 	}
 	w := &Worker{conn: conn, cmd: cmd, exited: make(chan struct{}), onProgress: cfg.OnProgress}
@@ -138,6 +154,9 @@ func Start(cfg Config) (*Worker, error) {
 	}()
 	if err := w.open(cfg); err != nil {
 		w.Close()
+		if errors.Is(err, ErrGone) && cmd.ProcessState.ExitCode() == exitRefused {
+			return nil, fmt.Errorf("%w: %s says why in the log", ErrRefused, cfg.Binary)
+		}
 		return nil, err
 	}
 	return w, nil
@@ -246,7 +265,7 @@ func (w *Worker) Input(in ledger.Input, caps func(assets []codec.AssetID) (ledge
 			break
 		}
 		if len(witnesses)+len(p.b) > maxWitnessBytes {
-			return out, w.broken("the witness set of input %d is above %d bytes", index, maxWitnessBytes)
+			return out, w.wrong("the witness set of input %d is above %d bytes", index, maxWitnessBytes)
 		}
 		witnesses = append(witnesses, p.b...)
 		count++
@@ -259,7 +278,7 @@ func (w *Worker) Input(in ledger.Input, caps func(assets []codec.AssetID) (ledge
 		return out, err
 	}
 	if index != record.GlobalInputIndex || last != index || entries != count {
-		return out, w.broken("the answer to input %d is for input %d, ends as input %d and holds %d of %d witness entries", record.GlobalInputIndex, index, last, count, entries)
+		return out, w.wrong("the answer to input %d is for input %d, ends as input %d and holds %d of %d witness entries", record.GlobalInputIndex, index, last, count, entries)
 	}
 
 	// The frames' bytes are those of the bundle, so its decoder checks
@@ -268,16 +287,16 @@ func (w *Worker) Input(in ledger.Input, caps func(assets []codec.AssetID) (ledge
 	if codec.HasChunkData(record.InputEncoding) {
 		raw = append(raw, sized(in.Ctx.SourceData)...)
 	}
-	records, err := codec.DecodeBundle(raw, cfg)
+	records, err := codec.DecodeBundleBounded(raw, cfg, uint32(len(record.InputEncoding)), cfg.MaxExecutionResult)
 	if err != nil || len(records) != 1 {
-		return out, w.broken("the bundle record of input %d does not decode: %v", index, err)
+		return out, w.wrong("the bundle record of input %d does not decode: %v", index, err)
 	}
 	out.Record = records[0]
 	if out.Result, err = codec.DecodeExecutionResult(result, cfg); err != nil {
-		return out, w.broken("the execution result of input %d does not decode: %v", index, err)
+		return out, w.wrong("the execution result of input %d does not decode: %v", index, err)
 	}
 	if out.Receipt, err = codec.DecodeReceipt(receipt); err != nil {
-		return out, w.broken("the receipt of input %d does not decode: %v", index, err)
+		return out, w.wrong("the receipt of input %d does not decode: %v", index, err)
 	}
 	return out, nil
 }
@@ -286,7 +305,7 @@ func (w *Worker) Input(in ledger.Input, caps func(assets []codec.AssetID) (ledge
 func (w *Worker) answer(p *payload, momentum types.Hash, caps func([]codec.AssetID) (ledger.CapRead, error)) (map[codec.AssetID]codec.U256, error) {
 	asked, n := p.hash(), int(p.u16())
 	if n < 1 || n > codec.MaxAssetsPerBatch {
-		return nil, w.broken("an L1 read of %d assets", n)
+		return nil, w.wrong("an L1 read of %d assets", n)
 	}
 	assets := make([]codec.AssetID, n)
 	for i := range assets {
@@ -296,7 +315,7 @@ func (w *Worker) answer(p *payload, momentum types.Hash, caps func([]codec.Asset
 		return nil, err
 	}
 	if asked != momentum {
-		return nil, w.broken("an L1 read at momentum %s for an input of momentum %s", asked, momentum)
+		return nil, w.wrong("an L1 read at momentum %s for an input of momentum %s", asked, momentum)
 	}
 	read, err := caps(assets)
 	var amounts []codec.U256
@@ -345,7 +364,7 @@ func (w *Worker) End(last uint64) (BatchResult, error) {
 	out.PostStateRoot, out.ReceiptRoot, out.OutboxRoot = p.hash(), p.hash(), p.hash()
 	n := p.u32()
 	if n > codec.MaxAssetsPerBatch {
-		return out, w.broken("%d asset flows", n)
+		return out, w.wrong("%d asset flows", n)
 	}
 	for range n {
 		out.AssetFlow = append(out.AssetFlow, codec.AssetFlowEntry{
@@ -368,9 +387,16 @@ func (w *Worker) Accept(root types.Hash) error {
 		return err
 	}
 	if got := p.hash(); got != root {
-		return w.broken("root %s accepted in the place of %s", got, root)
+		return w.wrong("root %s accepted in the place of %s", got, root)
 	}
 	return w.end(p)
+}
+
+// wrong is a fault in what the STF worker answered. The channel is of no
+// use any more.
+func (w *Worker) wrong(format string, args ...any) error {
+	w.gone = fmt.Errorf("%w: it answered otherwise than agreed", ErrGone)
+	return fmt.Errorf("%w: "+format, append([]any{ErrFault}, args...)...)
 }
 
 func (w *Worker) broken(format string, args ...any) error {
@@ -400,19 +426,19 @@ func (w *Worker) receive() (kind, *payload, error) {
 	if w.gone != nil {
 		return 0, nil, w.gone
 	}
-	var head [5]byte
+	var head [4]byte
 	if _, err := io.ReadFull(w.conn, head[:]); err != nil {
 		return 0, nil, w.broken("read: %v", err)
 	}
-	n := binary.BigEndian.Uint32(head[:4])
+	n := binary.BigEndian.Uint32(head[:])
 	if n == 0 || n > maxFrame {
-		return 0, nil, w.broken("a frame of %d bytes", n)
+		return 0, nil, w.wrong("a frame of %d bytes", n)
 	}
-	body := make([]byte, n-1)
+	body := make([]byte, n)
 	if _, err := io.ReadFull(w.conn, body); err != nil {
 		return 0, nil, w.broken("read: %v", err)
 	}
-	return kind(head[4]), &payload{b: body}, nil
+	return kind(body[0]), &payload{b: body[1:]}, nil
 }
 
 // expect returns the payload of the next frame, which must be a want,
@@ -441,7 +467,7 @@ func (w *Worker) unexpected(k kind, p *payload, want kind) error {
 	if k == kindFailed {
 		return w.failed(p)
 	}
-	return w.broken("frame 0x%02x, want 0x%02x", byte(k), byte(want))
+	return w.wrong("frame 0x%02x, want 0x%02x", byte(k), byte(want))
 }
 
 // failed turns a Failed frame into an error. Whatever it says, the
@@ -462,7 +488,7 @@ func (w *Worker) failed(p *payload) error {
 // end checks that p was read to its end and held every field.
 func (w *Worker) end(p *payload) error {
 	if p.short || len(p.b) != 0 {
-		return w.broken("a frame with a payload of another length")
+		return w.wrong("a frame with a payload of another length")
 	}
 	return nil
 }

@@ -90,3 +90,19 @@ func (r *Reader) ProveCaps(domainID uint32, height uint64, hash types.Hash, asse
 	}
 	return out, nil
 }
+
+// AcceptedAt returns the domain's nextBatchId, proven in the state of the
+// momentum at height, which must hash to hash: how many batches Settlement
+// had accepted by there.
+func (r *Reader) AcceptedAt(domainID uint32, height uint64, hash types.Hash) (uint64, error) {
+	m, err := r.capMomentum(height, hash)
+	if err != nil {
+		return 0, err
+	}
+	v := &View{Height: height, c: r.c, root: m.StateRoot, time: m.TimestampUnix, hash: m.Hash}
+	cur, err := v.InputSequenceCursor(domainID)
+	if err != nil {
+		return 0, err
+	}
+	return cur.NextBatchId, nil
+}

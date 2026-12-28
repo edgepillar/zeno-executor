@@ -220,6 +220,22 @@ func (w *stfWorld) NextBatchID(uint32) (uint64, error) {
 	return w.confirmed(), nil
 }
 
+func (w *stfWorld) AcceptedAt(_ uint32, height uint64, hash types.Hash) (uint64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if height+w.depth > w.frontier || w.moms[height-1].Momentum.Hash != hash {
+		return 0, errors.New("no such confirmed momentum")
+	}
+	if w.reads.Add(1)%31 == 30 {
+		return 0, errors.New("the node is away")
+	}
+	n := uint64(0)
+	for n < uint64(len(w.at)) && w.at[n] <= height {
+		n++
+	}
+	return n, nil
+}
+
 func (w *stfWorld) AcceptedEntries(_ uint32, from uint64) (uint64, []*definition.BatchEntry, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()

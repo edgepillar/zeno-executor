@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"maps"
 	"time"
 
 	"github.com/zenon-network/go-zenon/common/types"
-	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/internal/batch"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -20,71 +18,63 @@ import (
 // acceptKey is what the choice of the STF worker's next anchor depends
 // on.
 type acceptKey struct {
-	next   uint64 // the batches below it are accepted, matched and committed
-	height uint64 // the cursor's momentum height
+	next     uint64 // the batches below it are accepted, matched and committed
+	consumed uint64 // the height of the last consumed momentum
 }
 
-// acceptedEntries is Cursor.AcceptedEntries. With an STF worker it also
-// notes a height the answer was read at or below.
-func (l *loop) acceptedEntries(from uint64) (uint64, []*definition.BatchEntry, error) {
-	next, entries, err := l.cfg.Cursor.AcceptedEntries(l.cfg.DomainID, from)
-	if err != nil || l.stf == nil {
-		return next, entries, err
-	}
-	frontier, err := l.cfg.Momenta.FrontierHeight()
-	if err != nil {
-		return 0, nil, err
-	}
-	l.view = frontier - min(frontier, l.cfg.ConfirmationDepth)
-	return next, entries, nil
-}
-
-// matched notes that batch id equals the entry Settlement accepted.
-func (l *loop) matched(id uint64) {
-	if l.stf == nil {
-		return
-	}
-	if l.viewed == nil {
-		l.viewed = map[uint64]uint64{}
-	}
-	l.viewed[id] = l.view
-}
-
-// acceptStep moves the STF worker's anchor to the newest position whose
-// batches are committed here and accepted by Settlement as this executor
-// has them, and that no rollback goes below (recovery.STF.NextAnchor).
+// acceptStep moves the STF worker's anchor to the newest committed
+// position that is ConfirmationDepth below the last consumed momentum and
+// whose batches Settlement had accepted by there, as this executor has
+// them (recovery.STF.NextAnchor). A read of Settlement that fails leaves
+// the anchor where it is until the next pass.
 func (l *loop) acceptStep() error {
-	stf := l.stf
+	stf, rec, layout := l.stf, l.rcfg.STF, l.rcfg.Layout
 	if stf == nil || stf.Busy() {
 		return nil
 	}
-	key := acceptKey{next: min(l.checked, l.pos.NextBatchID), height: l.pos.MomentumHeight}
-	if key == l.asked {
+	recent, depth := l.follower.RecentMomenta(), l.cfg.ConfirmationDepth
+	key := acceptKey{next: min(l.checked, l.pos.NextBatchID), consumed: l.pos.MomentumHeight}
+	if n := len(recent); n > 0 {
+		key.consumed = recent[n-1].Height
+	}
+	if key == l.asked || key.consumed <= depth {
 		return nil
 	}
-	accepted := func(height uint64) uint64 {
-		next := key.next
-		for next > 0 {
-			if at, ok := l.viewed[next-1]; ok && at <= height {
-				break
-			}
-			next--
-		}
-		return next
+
+	// The momentum to ask at is one this run consumed or, right after a
+	// start, the one of a committed position.
+	deep := ledger.ConsumedMomentum{}
+	if n := uint64(len(recent)); n > depth {
+		deep = recent[n-1-depth]
+	} else if p, ok, err := rec.PositionBelow(layout, key.consumed-depth); err != nil {
+		return err
+	} else if ok {
+		deep = ledger.ConsumedMomentum{Height: p.MomentumHeight, Hash: p.MomentumHash}
 	}
-	to, ok, err := l.rcfg.STF.NextAnchor(l.rcfg, l.pos, accepted)
+	to, ok, err := rec.NextAnchor(layout, deep.Height, key.next)
 	if err != nil {
 		return err
 	}
 	if ok {
+		accepted, err := l.cfg.Cursor.AcceptedAt(l.cfg.DomainID, deep.Height, deep.Hash)
+		if errors.Is(err, recovery.ErrHalted) {
+			return err
+		}
+		if err != nil {
+			return nil
+		}
+		if to, ok, err = rec.NextAnchor(layout, deep.Height, min(key.next, accepted)); err != nil {
+			return err
+		}
+	}
+	if ok {
 		accept := func() error { return stf.Accept(to.PostStateRoot, to.LastInputSeq) }
-		if err := l.rcfg.STF.MoveAnchor(l.rcfg.Layout, to, accept); err != nil {
+		if err := rec.MoveAnchor(layout, to, accept); err != nil {
 			if errors.Is(err, stfworker.ErrFault) {
 				return halt(err)
 			}
 			return err
 		}
-		maps.DeleteFunc(l.viewed, func(id, _ uint64) bool { return id+1 < to.NextBatchID })
 	}
 	l.asked = key
 	return nil

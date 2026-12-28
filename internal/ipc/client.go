@@ -366,6 +366,33 @@ func (c *Client) MaxBatchWithdrawals(domainID uint32, height uint64, hash types.
 	}
 }
 
+// AcceptedAt implements runtime.CursorSource with one
+// AcceptedAtRequest. What it refuses to send, and how it fails, is
+// MaxBatchWithdrawals'.
+func (c *Client) AcceptedAt(domainID uint32, height uint64, hash types.Hash) (uint64, error) {
+	if c.broken != nil {
+		return 0, c.broken
+	}
+	if !c.haveDomainID || domainID != c.domainID {
+		return 0, fmt.Errorf("ipc: domainId %d is not this worker's configured domain", domainID)
+	}
+	if err := c.send(AcceptedAtRequest{Height: height, Hash: hash}); err != nil {
+		return 0, err
+	}
+	m, err := c.recv()
+	if err != nil {
+		return 0, err
+	}
+	switch v := m.(type) {
+	case Cursor:
+		return v.NextBatchID, nil
+	case SourceError:
+		return 0, sourceErr(v)
+	default:
+		return 0, c.fail(fmt.Errorf("ipc: unexpected reply %T to an accepted-at request", m))
+	}
+}
+
 // ProveCaps implements ledger.CapProver with one CapProofRequest. What
 // it refuses to send, and how it fails, is MaxBatchWithdrawals'.
 func (c *Client) ProveCaps(domainID uint32, height uint64, hash types.Hash, assets []codec.AssetID) (ledger.CapRead, error) {

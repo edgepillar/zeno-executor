@@ -162,6 +162,45 @@ type fakeCaps struct {
 	cap func(domainID uint32, height uint64, hash types.Hash, assets []codec.AssetID) ([]codec.U256, error)
 }
 
+// fakeSTF is an STFSource with one answer for every request.
+type fakeSTF struct {
+	next uint64
+	err  error
+}
+
+func (f fakeSTF) ProveCaps(uint32, uint64, types.Hash, []codec.AssetID) (ledger.CapRead, error) {
+	return ledger.CapRead{}, f.err
+}
+
+func (f fakeSTF) AcceptedAt(domainID uint32, height uint64, hash types.Hash) (uint64, error) {
+	if f.err == nil && (domainID != 1 || height != 9 || hash != types.Hash{0x0A}) {
+		return 0, errors.New("fake: another momentum")
+	}
+	return f.next, f.err
+}
+
+// TestServeAcceptedAt answers from the source, also when that fails.
+func TestServeAcceptedAt(t *testing.T) {
+	for _, tc := range []struct {
+		source fakeSTF
+		want   ipc.Message
+	}{
+		{fakeSTF{next: 7}, ipc.Cursor{NextBatchID: 7}},
+		{fakeSTF{err: fmt.Errorf("%w: x", recovery.ErrHalted)}, ipc.SourceError{Kind: ipc.SourceHalted}},
+		{fakeSTF{err: errors.New("x")}, ipc.SourceError{Kind: ipc.SourceUnavailable}},
+	} {
+		s, w := newChannel(t)
+		go serveAcceptedAt(s, ipc.AcceptedAtRequest{Height: 9, Hash: types.Hash{0x0A}}, WorkerConfig{DomainID: 1}, Sources{STF: tc.source})
+		got, err := ipc.ReadMessage(w, ipc.Supervisor)
+		if e, ok := got.(ipc.SourceError); ok {
+			got = ipc.SourceError{Kind: e.Kind}
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("answer %+v, %v; want %+v", got, err, tc.want)
+		}
+	}
+}
+
 func (f fakeCaps) MaxBatchWithdrawals(domainID uint32, height uint64, hash types.Hash, assets []codec.AssetID) ([]codec.U256, error) {
 	return f.cap(domainID, height, hash, assets)
 }
@@ -2232,6 +2271,7 @@ func TestServeBoundsEachNodeReadingFrameKind(t *testing.T) {
 		Records: fakeRecords{rec: func(uint32, uint64, types.Hash) (*definition.DomainRecord, bool, error) {
 			return nil, false, fail
 		}},
+		STF: fakeSTF{err: fail},
 	}
 	asset := codec.AssetIDFromZTS(types.ZnnTokenStandard)
 	kinds := []struct {
@@ -2245,6 +2285,8 @@ func TestServeBoundsEachNodeReadingFrameKind(t *testing.T) {
 		{"accepted", ipc.AcceptedRequest{FromBatchID: 1}, true},
 		{"assignment", ipc.AssignmentRequest{Height: 1}, true},
 		{"cap", ipc.CapRequest{Height: 1, Assets: []codec.AssetID{asset}}, true},
+		{"capProofs", ipc.CapProofRequest{Height: 1, Assets: []codec.AssetID{asset}}, true},
+		{"acceptedAt", ipc.AcceptedAtRequest{Height: 1}, true},
 		{"runtimeConfigs", ipc.RuntimeConfigRequest{Height: 2}, true},
 		{"momenta", ipc.MomentaRequest{Height: 1, Count: 1}, true},
 		{"committed", ipc.Committed{Commitment: commitmentFor(1, types.Address{}, 0, 5)}, false},

@@ -50,10 +50,11 @@ const (
 	TypeProgress             Type = 0x8D // W→S
 	TypeRuntimeConfigRequest Type = 0x8E // W→S
 	TypeCapProofRequest      Type = 0x8F // W→S
+	TypeAcceptedAtRequest    Type = 0x90 // W→S
 )
 
 // Side names the sender of a frame. Supervisor sends 0x01-0x0C and is
-// read with MaxFrame; Worker sends 0x81-0x8F and is read with
+// read with MaxFrame; Worker sends 0x81-0x90 and is read with
 // MaxWorkerFrame.
 type Side uint8
 
@@ -99,7 +100,7 @@ const (
 	burnMessageLen = 113
 )
 
-// Message is implemented by exactly the twenty-seven types below, all
+// Message is implemented by exactly the twenty-eight types below, all
 // with value receivers.
 type Message interface{ Type() Type }
 
@@ -170,6 +171,15 @@ type CursorRequest struct{}
 
 // Cursor carries the supervisor's highest observed nextBatchId for the domain.
 type Cursor struct{ NextBatchID uint64 }
+
+// AcceptedAtRequest asks for what CursorRequest does, in the state of the
+// momentum (Height, Hash).
+type AcceptedAtRequest struct {
+	Height uint64
+	Hash   types.Hash
+}
+
+func (AcceptedAtRequest) Type() Type { return TypeAcceptedAtRequest }
 
 func (CursorRequest) Type() Type { return TypeCursorRequest }
 func (Cursor) Type() Type        { return TypeCursor }
@@ -373,7 +383,7 @@ func sideOfType(t Type) (Side, bool) {
 	switch t {
 	case TypeConfig, TypeFrontier, TypeMomentum, TypeRangeEnd, TypeAnchor, TypeSourceError, TypeAssignment, TypeCap, TypeCursor, TypeAccepted, TypeRuntimeConfigs, TypeCapProofs:
 		return Supervisor, true
-	case TypeFrontierRequest, TypeMomentaRequest, TypeAnchorRequest, TypeCommitted, TypeAssignmentRequest, TypeCapRequest, TypeRetract, TypeRecovered, TypeCursorRequest, TypeAcceptedRequest, TypeWithdrawal, TypeWithdrawalsEnd, TypeProgress, TypeRuntimeConfigRequest, TypeCapProofRequest:
+	case TypeFrontierRequest, TypeMomentaRequest, TypeAnchorRequest, TypeCommitted, TypeAssignmentRequest, TypeCapRequest, TypeRetract, TypeRecovered, TypeCursorRequest, TypeAcceptedRequest, TypeWithdrawal, TypeWithdrawalsEnd, TypeProgress, TypeRuntimeConfigRequest, TypeCapProofRequest, TypeAcceptedAtRequest:
 		return Worker, true
 	default:
 		return 0, false
@@ -437,6 +447,8 @@ func Encode(m Message) ([]byte, error) {
 		payload, err = encodeCapRequest(CapRequest(v))
 	case CapProofs:
 		payload, err = encodeCapProofs(v)
+	case AcceptedAtRequest:
+		payload, err = encodeAcceptedAtRequest(v)
 	case CursorRequest:
 		payload = nil
 	case Cursor:
@@ -545,6 +557,8 @@ func decodePayload(t Type, payload []byte) (Message, error) {
 		return CapProofRequest(m.(CapRequest)), nil
 	case TypeCapProofs:
 		return decodeCapProofs(payload)
+	case TypeAcceptedAtRequest:
+		return decodeAcceptedAtRequest(payload)
 	case TypeCursorRequest:
 		return decodeCursorRequest(payload)
 	case TypeCursor:
@@ -1026,6 +1040,37 @@ func decodeCap(p []byte) (Message, error) {
 		copy(m.Amounts[i][:], b)
 	}
 	return m, nil
+}
+
+// --- AcceptedAtRequest ---
+
+func encodeAcceptedAtRequest(m AcceptedAtRequest) ([]byte, error) {
+	if m.Height < 1 {
+		return nil, errors.New("height must be at least 1")
+	}
+	w := &pwriter{}
+	w.u64(m.Height)
+	w.raw(m.Hash[:])
+	return w.buf, nil
+}
+
+func decodeAcceptedAtRequest(p []byte) (Message, error) {
+	r := newPReader(p)
+	height, err := r.u64()
+	if err != nil {
+		return nil, err
+	}
+	hash, err := r.fixed(32)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.end(); err != nil {
+		return nil, err
+	}
+	if height < 1 {
+		return nil, errPayload
+	}
+	return AcceptedAtRequest{Height: height, Hash: types.Hash(hash)}, nil
 }
 
 // --- CapProofs ---

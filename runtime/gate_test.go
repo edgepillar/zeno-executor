@@ -9,6 +9,7 @@ import (
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery/recoverytest"
 	"github.com/zenon-network/go-zenon/chain/nom"
+	"github.com/zenon-network/go-zenon/common/types"
 	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 )
 
@@ -26,6 +27,24 @@ type fakeCursor struct {
 	acceptedErr   error
 	acceptedCalls int
 	onAccepted    func(from uint64)
+	// at is the height each batch below next was accepted at. One it does
+	// not have was accepted at height 1.
+	at    []uint64
+	atErr error // the answer of AcceptedAt, when set
+}
+
+func (f *fakeCursor) AcceptedAt(_ uint32, height uint64, _ types.Hash) (uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.atErr != nil {
+		return 0, f.atErr
+	}
+	for id, at := range f.at {
+		if at > height {
+			return min(uint64(id), f.next), nil
+		}
+	}
+	return f.next, nil
 }
 
 func (f *fakeCursor) AcceptedEntries(_ uint32, from uint64) (uint64, []*definition.BatchEntry, error) {

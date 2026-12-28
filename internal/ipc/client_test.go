@@ -261,6 +261,44 @@ func TestClientRuntimeConfigs(t *testing.T) {
 	}
 }
 
+func TestClientAcceptedAt(t *testing.T) {
+	c, b := readyClient(t)
+	defer b.Close()
+	got := make(chan Message, 1)
+	go func() {
+		got <- recvFrom(t, b, Worker)
+		sendFrom(t, b, Cursor{NextBatchID: 7})
+	}()
+	if next, err := c.AcceptedAt(1, 9, types.Hash{0x0A}); err != nil || next != 7 {
+		t.Fatalf("AcceptedAt = %d, %v; want 7", next, err)
+	}
+	if req := <-got; req != (AcceptedAtRequest{Height: 9, Hash: types.Hash{0x0A}}) {
+		t.Fatalf("supervisor received %+v", req)
+	}
+	for name, at := range map[string][2]uint64{"domain 2": {2, 9}, "height 0": {1, 0}} {
+		if _, err := c.AcceptedAt(uint32(at[0]), at[1], types.Hash{}); err == nil || c.Broken() != nil {
+			t.Fatalf("%s: err = %v, Broken() = %v; want a plain error", name, err, c.Broken())
+		}
+	}
+	for _, kind := range []SourceErrorKind{SourceHalted, SourceUnavailable} {
+		go func() {
+			recvFrom(t, b, Worker)
+			sendFrom(t, b, SourceError{Kind: kind, Message: "x"})
+		}()
+		_, err := c.AcceptedAt(1, 9, types.Hash{})
+		if halted := errors.Is(err, recovery.ErrHalted); err == nil || halted != (kind == SourceHalted) || c.Broken() != nil {
+			t.Fatalf("kind %d: err = %v, Broken() = %v", kind, err, c.Broken())
+		}
+	}
+	go func() {
+		recvFrom(t, b, Worker)
+		sendFrom(t, b, Frontier{Height: 1})
+	}()
+	if _, err := c.AcceptedAt(1, 9, types.Hash{}); !errors.Is(err, ErrChannel) {
+		t.Fatalf("answered by a frontier: err = %v, want ErrChannel", err)
+	}
+}
+
 func TestClientCap(t *testing.T) {
 	c, b := readyClient(t)
 	defer b.Close()

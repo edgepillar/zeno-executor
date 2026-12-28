@@ -358,7 +358,7 @@ func boot(cfg Config) (Ready, error) {
 			return rdy, err
 		}
 		if cfg.STF != nil {
-			if err := cfg.STF.fresh(cfg.Layout); err != nil {
+			if err := cfg.STF.fresh(cfg.Layout, cfg.STFSpecHash); err != nil {
 				return rdy, err
 			}
 			rdy = Ready{Fresh: true}
@@ -391,7 +391,7 @@ func boot(cfg Config) (Ready, error) {
 			return rdy, halted("reorg deeper than confirmationDepth %d: domain %d: the node's momentum at the cursor's height %d is %s, not the committed %s; the fork is below every momentum height this executor still has a record of: check the node; if the chain did reorg, "+resyncRemedy,
 				cfg.ConfirmationDepth, cfg.DomainID, pos.MomentumHeight, node, pos.MomentumHash, cfg.Layout.Root)
 		case height == pos.MomentumHeight && cfg.STF != nil:
-			if err := cfg.STF.restore(cfg.Layout, pos); err != nil {
+			if err := cfg.STF.restore(cfg.Layout, cfg.STFSpecHash, pos); err != nil {
 				return rdy, err
 			}
 			rdy = Ready{Position: pos}

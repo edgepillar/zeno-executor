@@ -143,6 +143,7 @@ func validTable() []msgCase {
 		{"capRequest", Worker, CapRequest{Height: 9, Hash: types.Hash{1}, Assets: []codec.AssetID{codec.AssetIDFromZTS(types.ZnnTokenStandard), codec.AssetIDFromZTS(types.QsrTokenStandard)}}},
 		{"cap", Supervisor, Cap{Amounts: []codec.U256{{31: 7}, {31: 8}}}},
 		{"capProofRequest", Worker, CapProofRequest{Height: 9, Hash: types.Hash{1}, Assets: []codec.AssetID{codec.AssetIDFromZTS(types.ZnnTokenStandard)}}},
+		{"acceptedAtRequest", Worker, AcceptedAtRequest{Height: 9, Hash: types.Hash{1}}},
 		{"capProofs", Supervisor, CapProofs{Read: ledger.CapRead{Header: nom.SignedMomentumHeader{Version: 3, Height: 9}, Caps: []ledger.CapProof{{Value: make([]byte, 32), Proof: []byte{1}}, {Proof: []byte{2}}}}}},
 		{"cursorRequest", Worker, CursorRequest{}},
 		{"cursor", Supervisor, Cursor{NextBatchID: 12}},

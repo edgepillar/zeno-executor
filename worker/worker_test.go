@@ -345,6 +345,8 @@ type noCursor struct{}
 
 func (noCursor) NextBatchID(uint32) (uint64, error) { return 0, nil }
 
+func (noCursor) AcceptedAt(uint32, uint64, types.Hash) (uint64, error) { return 0, nil }
+
 func (noCursor) AcceptedEntries(uint32, uint64) (uint64, []*definition.BatchEntry, error) {
 	return 0, nil, nil
 }

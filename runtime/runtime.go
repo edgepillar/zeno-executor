@@ -147,6 +147,10 @@ type CursorSource interface {
 	// The list is empty only when from is at or above nextBatchId. An error wrapping
 	// recovery.ErrHalted halts Run; any other error is retried as a source outage.
 	AcceptedEntries(domainID uint32, from uint64) (uint64, []*definition.BatchEntry, error)
+	// AcceptedAt returns nextBatchId in the state of the momentum (height, hash). It is asked
+	// only with an STF worker, whose durable root moves no further than the answer. An error
+	// wrapping recovery.ErrHalted halts Run; after any other the durable root stays where it is.
+	AcceptedAt(domainID uint32, height uint64, hash types.Hash) (uint64, error)
 }
 
 func (c Config) validate() error {

@@ -130,3 +130,22 @@ func TestProveCaps(t *testing.T) {
 	_, err = r.ProveCaps(fx.DomainID, h, hash, assets)
 	mustHalt(t, "bad proof", err)
 }
+
+func TestAcceptedAt(t *testing.T) {
+	fx := znndtest.Load(t)
+	h := fx.ReadHeight
+	hash := hashOf(t, fx, h)
+	want := fx.Expected.Cursor.NextBatchId
+	if want == 0 {
+		t.Fatal("the fixture has no accepted batch")
+	}
+	srv, r := newAssignmentReader(t, fx)
+	if next, err := r.AcceptedAt(fx.DomainID, h, hash); err != nil || next != want {
+		t.Fatalf("AcceptedAt = %d, %v; want %d", next, err, want)
+	}
+	_, err := r.AcceptedAt(fx.DomainID, h, types.Hash{0x01})
+	mustPlain(t, "hash mismatch", err)
+	srv.TamperProof(func(p *znndtest.Proof) { p.Root[0] ^= 0x01 })
+	_, err = r.AcceptedAt(fx.DomainID, h, hash)
+	mustHalt(t, "bad proof", err)
+}

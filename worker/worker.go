@@ -162,6 +162,9 @@ func run(ctx context.Context, conn io.ReadWriter, newPlugin NewPlugin) int {
 // refuses the domain when its genesis is not the registered one.
 func stfWorker(cfg Config, dir string, caps ledger.CapProver, progress func(uint64)) (*batch.STF, error) {
 	w, err := stfworker.Start(stfworker.Config{Binary: cfg.STFWorkerBinary, DomainID: cfg.DomainID, NetworkName: cfg.NetworkName, Directory: dir, OnProgress: func() { progress(0) }})
+	if errors.Is(err, stfworker.ErrRefused) || errors.Is(err, stfworker.ErrFault) {
+		return nil, fmt.Errorf("%w: %w", runtime.ErrConfig, err)
+	}
 	if err != nil {
 		return nil, err
 	}

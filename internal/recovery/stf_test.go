@@ -7,6 +7,9 @@ import (
 	"github.com/zenon-network/go-zenon/common/types"
 )
 
+// spec is the state-transition function of these tests.
+var spec = types.Hash{0xAA}
+
 func stfPosition(height, batches uint64) Position {
 	return Position{
 		LastInputSeq: height * 10, PostStateRoot: types.Hash{0xEE, byte(height)}, MomentumHeight: height,
@@ -36,7 +39,7 @@ func TestMoveAnchorSurvivesACrash(t *testing.T) {
 	}
 	genesis := types.Hash{1}
 	s := &STF{Genesis: genesis, Anchor: genesis}
-	if err := s.fresh(l); err != nil {
+	if err := s.fresh(l, spec); err != nil {
 		t.Fatal(err)
 	}
 	positions := []Position{stfPosition(1, 1), stfPosition(3, 2), stfPosition(5, 4)}
@@ -64,7 +67,7 @@ func TestMoveAnchorSurvivesACrash(t *testing.T) {
 		for _, want := range []Position{before, to} {
 			var from Position
 			next := caughtUp(s.rootAt(want), cursor, &from)
-			if err := next.restore(l, cursor); err != nil || from != want {
+			if err := next.restore(l, spec, cursor); err != nil || from != want {
 				t.Fatalf("restore from root %s = %v from %+v, want from %+v", next.Anchor, err, from, want)
 			}
 		}
@@ -76,14 +79,17 @@ func TestMoveAnchorSurvivesACrash(t *testing.T) {
 
 	var from Position
 	for name, root := range map[string]types.Hash{"another root": {9}, "genesis, long after": genesis} {
-		if err := caughtUp(root, cursor, &from).restore(l, cursor); !errors.Is(err, ErrHalted) {
+		if err := caughtUp(root, cursor, &from).restore(l, spec, cursor); !errors.Is(err, ErrHalted) {
 			t.Fatalf("restore from %s = %v, want ErrHalted", name, err)
 		}
 	}
-	if err := caughtUp(positions[1].PostStateRoot, positions[0], &from).restore(l, positions[0]); !errors.Is(err, ErrHalted) {
+	if err := caughtUp(positions[1].PostStateRoot, positions[0], &from).restore(l, spec, positions[0]); !errors.Is(err, ErrHalted) {
 		t.Fatalf("restore to a position before the anchor = %v, want ErrHalted", err)
 	}
-	if err := (&STF{Genesis: genesis, Anchor: positions[0].PostStateRoot}).fresh(l); !errors.Is(err, ErrHalted) {
+	if err := caughtUp(before.PostStateRoot, cursor, &from).restore(l, types.Hash{0xAB}, cursor); !errors.Is(err, ErrHalted) {
+		t.Fatalf("restore with another stfSpecHash = %v, want ErrHalted", err)
+	}
+	if err := (&STF{Genesis: genesis, Anchor: positions[0].PostStateRoot}).fresh(l, spec); !errors.Is(err, ErrHalted) {
 		t.Fatalf("fresh with a state = %v, want ErrHalted", err)
 	}
 }
@@ -93,39 +99,36 @@ func TestNextAnchor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{Layout: l, ConfirmationDepth: 4}
 	for _, p := range []Position{stfPosition(1, 1), stfPosition(3, 2), stfPosition(5, 4), stfPosition(9, 6)} {
 		if err := addPosition(l, p); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, tc := range []struct {
-		name         string
-		at           Position
-		height, next uint64
-		since        uint64 // the height at which the batches below next were accepted
-		want         uint64 // the height of the position, 0 for none
+		name           string
+		at             Position
+		deep, accepted uint64
+		want           uint64 // the height of the position, 0 for none
 	}{
-		{"deep and accepted", Position{}, 9, 4, 5, 5},
-		{"one batch is not accepted", Position{}, 9, 3, 5, 3},
-		{"not deep enough", Position{}, 8, 4, 3, 3},
-		{"nothing is deep enough", Position{}, 4, 4, 1, 0},
-		{"nothing is accepted", Position{}, 9, 0, 0, 0},
-		{"accepted not deep enough", Position{}, 9, 4, 6, 0},
-		{"accepted above the position, and deep", Position{}, 10, 4, 6, 5},
-		{"there already", stfPosition(5, 4), 9, 5, 5, 0},
-		{"never back", stfPosition(5, 4), 9, 2, 5, 0},
+		{"deep and accepted", Position{}, 5, 4, 5},
+		{"deep and accepted, with more to come", Position{}, 8, 5, 5},
+		{"one batch is not accepted", Position{}, 5, 3, 3},
+		{"not deep enough", Position{}, 4, 4, 3},
+		{"nothing is deep enough", Position{}, 0, 4, 0},
+		{"nothing is accepted", Position{}, 9, 0, 0},
+		{"there already", stfPosition(5, 4), 8, 5, 0},
+		{"never back", stfPosition(5, 4), 5, 2, 0},
 	} {
 		s := &STF{at: tc.at}
-		accepted := func(height uint64) uint64 {
-			if height < tc.since {
-				return 0
-			}
-			return tc.next
-		}
-		to, ok, err := s.NextAnchor(cfg, stfPosition(tc.height, 9), accepted)
+		to, ok, err := s.NextAnchor(l, tc.deep, tc.accepted)
 		if err != nil || ok != (tc.want != 0) || ok && to.MomentumHeight != tc.want {
 			t.Errorf("%s: NextAnchor = %+v, %v, %v, want height %d", tc.name, to, ok, err, tc.want)
+		}
+	}
+	for deep, want := range map[uint64]uint64{0: 0, 1: 1, 2: 1, 8: 5, 9: 9, 20: 9} {
+		p, ok, err := (&STF{}).PositionBelow(l, deep)
+		if err != nil || ok != (want != 0) || p.MomentumHeight != want {
+			t.Errorf("PositionBelow(%d) = %+v, %v, %v, want height %d", deep, p, ok, err, want)
 		}
 	}
 }
@@ -139,7 +142,7 @@ func TestRollbackBelowTheAnchorStartsOver(t *testing.T) {
 		cfg := testConfig(t, 4)
 		l := cfg.Layout
 		s := &STF{Genesis: genesis, Anchor: genesis}
-		if err := s.fresh(l); err != nil {
+		if err := s.fresh(l, spec); err != nil {
 			t.Fatal(err)
 		}
 		at, cursor := stfPosition(5, 1), stfPosition(9, 2)
@@ -175,7 +178,7 @@ func TestRollbackBelowTheAnchorStartsOver(t *testing.T) {
 			if _, found, err := ReadCursor(l); err != nil || found {
 				t.Fatalf("cursor found %v, %v after the cut", found, err)
 			}
-			err, rdy = cfg.STF.fresh(l), Ready{Fresh: true} // what the next boot does
+			err, rdy = cfg.STF.fresh(l, spec), Ready{Fresh: true} // what the next boot does
 		}
 		if err != nil || !rdy.Fresh || cfg.STF.at != (Position{}) {
 			t.Fatalf("cut %v: %+v at %+v, %v, want a fresh start", cut, rdy, cfg.STF.at, err)
