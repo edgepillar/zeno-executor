@@ -1,15 +1,21 @@
 package runtime
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
 
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
+	"github.com/Zeno-L2/zeno-executor/internal/workerproc"
 )
 
 // anchorOf is the position stf.json says the STF worker's durable root
@@ -153,5 +159,94 @@ func TestDurableRootFollowsASync(t *testing.T) {
 	l.waitFor("the durable root at batch 9", func() bool { return anchorOf(t, cfg).NextBatchID == 10 })
 	if err := l.stop(); err != nil {
 		t.Fatalf("Run after a restart: %v", err)
+	}
+}
+
+// TestAFalseAnswerHalts has the STF worker say a wrong root, at the first
+// input and when a start applies the committed batches again. The domain
+// halts, since another try would end the same way, and commits nothing.
+func TestAFalseAnswerHalts(t *testing.T) {
+	if !onSTF() {
+		t.Skip("STF_WORKER names no STF worker")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	liar := filepath.Join(t.TempDir(), "liar")
+	script := fmt.Sprintf("#!/bin/sh\nSTF_LIAR_FOR='%s' exec '%s' -test.run='^TestFalseAnswers$'\n", os.Getenv("STF_WORKER"), self)
+	if err := os.WriteFile(liar, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, honest := range []uint64{0, 2} { // batches before the liar starts
+		t.Run(fmt.Sprintf("after %d batches", honest), func(t *testing.T) {
+			lowerCommitInterval(t, 1)
+			src := &chainSource{}
+			cfg := validConfig(t, src)
+			if honest > 0 {
+				src.set(variedChain(15), 1)
+				l := startRun(t, cfg, src, scriptDomain{})
+				for id := range honest {
+					src.set(variedChain(15), id+1+cfg.ConfirmationDepth)
+					waitNextBatchID(t, cfg, id+1)
+				}
+				if err := l.stop(); err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+			}
+			before, _ := cursorAt(t, cfg)
+			src.set(variedChain(15), 14)
+			cfg.StartSTF = starterOf(liar, cfg.DomainID)
+			l := startRun(t, cfg, src, scriptDomain{})
+			haltNames(t, l.exit(), "input 0", "the STF worker's root")
+			if after, _ := cursorAt(t, cfg); after != before {
+				t.Fatalf("the cursor went from %+v to %+v", before, after)
+			}
+		})
+	}
+}
+
+// TestFalseAnswers is the program of TestAFalseAnswerHalts: it stands
+// between a domain worker and its STF worker and changes each root after an
+// input.
+func TestFalseAnswers(t *testing.T) {
+	name := os.Getenv("STF_LIAR_FOR")
+	if name == "" {
+		t.Skip("no test but a program of one")
+	}
+	domainWorker := os.NewFile(3, "domain worker")
+	ours, theirs, err := workerproc.Socketpair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(name)
+	cmd.ExtraFiles, cmd.Stderr = []*os.File{theirs}, os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	theirs.Close()
+	go func() {
+		_, _ = io.Copy(ours, domainWorker)
+		os.Exit(0)
+	}()
+	const (
+		result = 0x83
+		root   = 1 + 8 + 4 + 2 + 8 + 32 // after the kind, the index, a length, and the result's version, index and first root
+	)
+	for {
+		frame := make([]byte, 4)
+		if _, err := io.ReadFull(ours, frame); err != nil {
+			os.Exit(0)
+		}
+		frame = append(frame, make([]byte, binary.BigEndian.Uint32(frame))...)
+		if _, err := io.ReadFull(ours, frame[4:]); err != nil {
+			os.Exit(0)
+		}
+		if frame[4] == result {
+			frame[4+root] ^= 1
+		}
+		if _, err := domainWorker.Write(frame); err != nil {
+			os.Exit(0)
+		}
 	}
 }

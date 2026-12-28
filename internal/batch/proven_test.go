@@ -3,6 +3,7 @@ package batch
 import (
 	"bytes"
 	"crypto/sha3"
+	"encoding/binary"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -120,86 +121,152 @@ func TestProvenTree(t *testing.T) {
 	}
 }
 
-// TestProvenTreeRefuses changes one of some proofs, or what it is said to
-// prove, and wants openTree to take exactly what package trie takes.
+// TestProvenTreeRefuses changes some of a few proofs, or what they are said
+// to prove, and wants openTree to take exactly what package trie takes.
 func TestProvenTreeRefuses(t *testing.T) {
-	refused := 0
-	for seed := range uint64(20000) {
+	taken := map[bool]int{}
+	for seed := range uint64(40000) {
 		s := newProvenState(seed, int(seed%12))
 		witnesses := s.touch(1 + s.rnd.IntN(4))
 		root := s.tree.Root()
+		// A key can come twice. What the state has for each key stays known.
+		witnesses = append(witnesses, witnesses[:s.rnd.IntN(2)]...)
 		values := make([][]byte, len(witnesses))
 		for i, w := range witnesses {
 			values[i] = s.values[w.DerivedKey]
+			witnesses[i].Proof = bytes.Clone(w.Proof)
+		}
+		for range 1 + s.rnd.IntN(2) {
+			s.damage(&witnesses[s.rnd.IntN(len(witnesses))])
+		}
+		if s.rnd.IntN(20) == 0 {
+			root = types.Hash{}
 		}
 		want := true
-		w := &witnesses[s.rnd.IntN(len(witnesses))]
-		switch s.rnd.IntN(12) {
-		case 0:
-			w.Proof[s.rnd.IntN(len(w.Proof))] ^= 1 << s.rnd.IntN(8)
-		case 1:
-			w.Proof = w.Proof[:s.rnd.IntN(len(w.Proof))]
-		case 2:
-			w.Proof = append(w.Proof, make([]byte, 1+s.rnd.IntN(68))...)
-		case 3:
-			w.Proof = s.witness(s.path()).Proof
-		case 4:
-			w.DerivedKey = s.path()
-		case 5:
-			w.Proof[0] = byte(s.rnd.IntN(4))
-		case 6:
-			root = types.Hash{}
-		case 7:
-			if len(w.Proof) >= 65 {
-				clear(w.Proof[33:65])
-			}
-		case 8:
-			switch w.Form {
-			case codec.WitnessValue:
-				w.Value = append(bytes.Clone(w.Value), 1)
-			case codec.WitnessLengthAndHash:
-				w.ValueLen ^= uint32(s.rnd.IntN(2))
-				w.ValueHash[s.rnd.IntN(32)] ^= 1
-			}
-			want = w.Form == codec.WitnessAbsent
-		case 9: // the walk passes another level
-			if level := s.rnd.IntN(256); len(w.Proof) >= 65 {
-				last := 0
-				for i := range 256 {
-					if w.Proof[1+i/8]&(0x80>>(i%8)) != 0 {
-						last = i
-					}
-				}
-				w.Proof[1+last/8] ^= 0x80 >> (last % 8)
-				w.Proof[1+level/8] |= 0x80 >> (level % 8)
-			}
-		case 10: // the walk goes on below its leaf
-			level := 224 + s.rnd.IntN(32)
-			if at := &w.Proof[1+level/8]; *at&(0x80>>(level%8)) == 0 {
-				*at |= 0x80 >> (level % 8)
-				w.Proof = slices.Insert(w.Proof, 33, bytes.Repeat([]byte{1}, 32)...)
-			}
-		case 11:
-			w.Proof = make([]byte, 33)
-		}
 		for i, w := range witnesses {
 			ok := false
-			if w.Form == codec.WitnessAbsent {
+			switch w.Form {
+			case codec.WitnessAbsent:
 				ok, _ = trie.VerifyAbsenceByPath(root, w.DerivedKey, w.Proof)
-			} else {
+			case codec.WitnessValue:
+				ok, _ = trie.VerifyProofByPath(root, w.DerivedKey, w.Value, w.Proof)
+			case codec.WitnessLengthAndHash:
 				ok, _ = trie.VerifyProofByPath(root, w.DerivedKey, values[i], w.Proof)
+				ok = ok && int(w.ValueLen) == len(values[i]) && w.ValueHash == types.Hash(sha3.Sum256(values[i]))
 			}
 			want = want && ok
 		}
-		if !want {
-			refused++
-		}
+		taken[want]++
 		if _, err := openTree(root, witnesses); (err == nil) != want {
 			t.Fatalf("seed %d: openTree = %v, and package trie takes the proofs: %v", seed, err, want)
 		}
 	}
-	if refused < 10000 {
-		t.Fatalf("only %d of the changes were wrong", refused)
+	if taken[true] < 1000 || taken[false] < 20000 {
+		t.Fatalf("proofs taken and refused: %v", taken)
+	}
+}
+
+// damage changes one thing of w, which may leave it as it is.
+func (s *provenState) damage(w *codec.WitnessEntry) {
+	switch s.rnd.IntN(12) {
+	case 0:
+		if len(w.Proof) > 0 {
+			w.Proof[s.rnd.IntN(len(w.Proof))] ^= 1 << s.rnd.IntN(8)
+		}
+	case 1:
+		w.Proof = w.Proof[:s.rnd.IntN(len(w.Proof)+1)]
+	case 2:
+		w.Proof = append(w.Proof, make([]byte, 1+s.rnd.IntN(68))...)
+	case 3:
+		w.Proof = s.witness(s.path()).Proof
+	case 4:
+		w.DerivedKey = s.path()
+	case 5: // another kind of proof
+		if len(w.Proof) > 0 {
+			w.Proof[0] = byte(s.rnd.IntN(4))
+		}
+	case 6: // a sibling that is no hash
+		if len(w.Proof) >= 65 {
+			clear(w.Proof[33:65])
+		}
+	case 7:
+		w.Value = append(bytes.Clone(w.Value), 1)
+		w.ValueLen ^= uint32(s.rnd.IntN(2))
+		w.ValueHash[s.rnd.IntN(32)] ^= byte(s.rnd.IntN(2))
+	case 8: // the walk passes another level
+		if level := s.rnd.IntN(256); len(w.Proof) >= 65 {
+			last := 0
+			for i := range 256 {
+				if w.Proof[1+i/8]&(0x80>>(i%8)) != 0 {
+					last = i
+				}
+			}
+			w.Proof[1+last/8] ^= 0x80 >> (last % 8)
+			w.Proof[1+level/8] |= 0x80 >> (level % 8)
+		}
+	case 9: // the walk goes on below its leaf
+		if level := 224 + s.rnd.IntN(32); len(w.Proof) >= 33 && w.Proof[1+level/8]&(0x80>>(level%8)) == 0 {
+			w.Proof[1+level/8] |= 0x80 >> (level % 8)
+			w.Proof = slices.Insert(w.Proof, 33, bytes.Repeat([]byte{1}, 32)...)
+		}
+	case 10:
+		w.Proof = make([]byte, 33)
+	case 11: // the right proof, said to prove something else
+		w.Form = codec.WitnessForm(s.rnd.IntN(3))
+		switch s.rnd.IntN(3) {
+		case 0:
+			w.Value, w.ValueLen, w.ValueHash = []byte{}, 0, sha3.Sum256(nil)
+		case 1:
+			// The leaf that stands in an absent key's place has these.
+			if n := len(w.Proof); n >= 33+68 {
+				w.ValueLen, w.ValueHash = binary.BigEndian.Uint32(w.Proof[n-36:]), types.Hash(w.Proof[n-32:])
+			}
+		}
+	}
+}
+
+// TestProvenTreeOfEveryLevel has a tree in which the walk to one key passes
+// all 256 levels.
+func TestProvenTreeOfEveryLevel(t *testing.T) {
+	s := newProvenState(1, 0)
+	one := func(level int) (p trie.Path) {
+		p[level/8] = 0x80 >> (level % 8)
+		return p
+	}
+	s.write(trie.Path{}, []byte{1})
+	for level := range 256 {
+		s.write(one(level), []byte{2})
+	}
+	keys := []trie.Path{{}, one(255), one(254), one(100), one(0)}
+	var witnesses []codec.WitnessEntry
+	for _, p := range keys {
+		witnesses = append(witnesses, s.witness(p))
+	}
+	for change := range 1 << len(keys) { // which of the keys to delete
+		tree, err := openTree(s.tree.Root(), witnesses)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, p := range keys {
+			value := []byte{3}
+			if change>>i&1 == 1 {
+				value = nil
+			}
+			s.write(p, value)
+			if err := tree.write(p, value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := tree.rootHash(); got != s.tree.Root() {
+			t.Fatalf("deleting %05b: root = %s, want %s", change, got, s.tree.Root())
+		}
+		for i, p := range keys {
+			value := []byte{2}
+			if i == 0 {
+				value = []byte{1}
+			}
+			s.write(p, value)
+		}
 	}
 }
 

@@ -28,7 +28,8 @@ const executorModule = "github.com/Zeno-L2/zeno-executor"
 var allowedTrie = map[string]bool{
 	"Path": true, "RootOfLeaves": true, "ProveByPath": true,
 	"VerifyProofByPath": true, "VerifyAbsenceByPath": true,
-	"CompactTree": true, "NewCompactTree": true,
+	"InternalHash": true, // takes no key: package batch hashes what proofs show
+	"CompactTree":  true, "NewCompactTree": true,
 	"CompactTree.Insert": true, "CompactTree.Delete": true,
 	"CompactTree.Root": true, "CompactTree.ProveByPath": true,
 }

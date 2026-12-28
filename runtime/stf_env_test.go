@@ -27,8 +27,11 @@ func stfFromEnv(cfg *Config) {
 	if binary == "" {
 		return
 	}
-	id := cfg.DomainID
-	cfg.StartSTF = func(dir string) (*batch.STF, error) {
+	cfg.StartSTF = starterOf(binary, cfg.DomainID)
+}
+
+func starterOf(binary string, id uint32) func(string) (*batch.STF, error) {
+	return func(dir string) (*batch.STF, error) {
 		w, err := stfworker.Start(stfworker.Config{Binary: binary, DomainID: id, NetworkName: "testnet", Directory: dir})
 		if err != nil {
 			return nil, err
