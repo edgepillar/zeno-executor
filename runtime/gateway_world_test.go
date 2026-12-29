@@ -34,6 +34,8 @@ type gatewayL1 struct {
 	w     *stfWorld
 	flaky *atomic.Bool
 	n     *atomic.Int64
+	// last is the confirmed height it last answered.
+	last *atomic.Uint64
 }
 
 var errAway = errors.New("the node is away")
@@ -54,6 +56,7 @@ func (g gatewayL1) ConfirmedHeight() (uint64, error) {
 	if g.w.frontier <= g.w.depth {
 		return 0, errors.New("nothing is confirmed")
 	}
+	g.last.Store(g.w.frontier - g.w.depth)
 	return g.w.frontier - g.w.depth, nil
 }
 
@@ -247,6 +250,7 @@ type worldGateway struct {
 	mu     sync.Mutex
 	chain  *gateway.Chain
 	seen   uint64 // the world's reorgs when the last good poll began
+	top    uint64 // the highest confirmed height it polled at since it started
 	polls  int
 	err    error
 	cancel context.CancelFunc
@@ -277,7 +281,7 @@ func newGateway(w *stfWorld, files string, flaky bool) *worldGateway {
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	g := &worldGateway{w: w, files: files, dir: dir, l1: gatewayL1{w: w, flaky: new(atomic.Bool), n: new(atomic.Int64)}}
+	g := &worldGateway{w: w, files: files, dir: dir, l1: gatewayL1{w: w, flaky: new(atomic.Bool), n: new(atomic.Int64), last: new(atomic.Uint64)}}
 	g.l1.flaky.Store(flaky)
 	return g
 }
@@ -316,6 +320,7 @@ func (g *worldGateway) open(loop bool) {
 	// A millisecond here is 300 of the gateway's.
 	began := time.Now()
 	g.chain.SetClock(func() time.Time { return began.Add(300*time.Since(began) + time.Duration(g.skip.Load())) })
+	g.top = 0
 	g.cancel, g.done = cancel, make(chan struct{})
 	if !loop {
 		close(g.done)
@@ -335,8 +340,10 @@ func (g *worldGateway) poll(ctx context.Context) {
 	defer g.mu.Unlock()
 	began := g.w.reorgs.Load()
 	g.err = g.chain.Poll(ctx)
-	if g.err == nil {
-		g.seen = began
+	// A poll below an earlier one changes nothing, so it has not seen what
+	// a reorg did.
+	if h := g.l1.last.Load(); g.err == nil && h >= g.top {
+		g.seen, g.top = began, h
 	}
 	g.polls++
 }
