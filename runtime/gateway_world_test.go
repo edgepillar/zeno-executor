@@ -254,10 +254,10 @@ type worldGateway struct {
 
 	logMu sync.Mutex
 	log   []string
-	// taken is how many confirmed batches reorgs had taken back when the
-	// gateway's cache was made.
-	taken int
-	skip  atomic.Int64 // of the clock
+	// missed is set once the gateway was stopped before it had seen a
+	// reorg. Its index may then hold a batch that is no longer accepted.
+	missed bool
+	skip   atomic.Int64 // of the clock
 
 	upstream string // of a REMOTE gateway
 	web      atomic.Pointer[gateway.Server]
@@ -277,7 +277,7 @@ func newGateway(w *stfWorld, files string, flaky bool) *worldGateway {
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	g := &worldGateway{w: w, files: files, dir: dir, l1: gatewayL1{w: w, flaky: new(atomic.Bool), n: new(atomic.Int64)}, taken: w.taken}
+	g := &worldGateway{w: w, files: files, dir: dir, l1: gatewayL1{w: w, flaky: new(atomic.Bool), n: new(atomic.Int64)}}
 	g.l1.flaky.Store(flaky)
 	return g
 }
@@ -344,6 +344,7 @@ func (g *worldGateway) poll(ctx context.Context) {
 func (g *worldGateway) close() {
 	g.cancel()
 	<-g.done
+	g.missed = g.missed || g.seen != g.w.reorgs.Load()
 	g.web.Store(nil)
 	if err := g.chain.Close(); err != nil {
 		g.w.t.Fatal(err)
@@ -360,11 +361,10 @@ func sameHead(b *gateway.BatchHead, e *definition.BatchEntry) bool {
 	return b.PostStateRoot == e.PostStateRoot && b.LastInputSeq == e.LastInputSeq
 }
 
-// check compares what the gateway says with Settlement, and repairs the
-// gateway the way an operator would.
+// check compares what the gateway says with Settlement. It removes the
+// cache of one that missed a reorg, as an operator has to.
 func (g *worldGateway) check(counts map[string]int, fail func(string, ...any)) {
 	w := g.w
-	taken := w.taken
 	var h gateway.Head
 	var wrong bool
 	look := func() {
@@ -382,43 +382,18 @@ func (g *worldGateway) check(counts map[string]int, fail func(string, ...any)) {
 	}
 	switch {
 	case h.Status == gateway.StatusInconsistent:
-		if taken == g.taken {
-			fail("the gateway is INCONSISTENT at batch %d without a reorg of a confirmed batch:\n%s", *h.InconsistentAt, g.tail(12))
+		if !g.missed {
+			fail("the gateway is INCONSISTENT at batch %d:\n%s", *h.InconsistentAt, g.tail(12))
 		}
-		counts["gateway: INCONSISTENT after a reorg"]++
-		g.logMu.Lock()
-		for i := len(g.log) - 1; i >= 0; i-- {
-			if strings.Contains(g.log[i], "ALARM") {
-				why := g.log[i]
-				for _, k := range []string{"changed after the gateway", "holds none", "not the ones Settlement admitted", "differs from the batch the gateway indexed", "check 3", "check 2", "differs from the one the index holds"} {
-					if strings.Contains(why, k) {
-						why = k
-					}
-				}
-				counts["gateway: because: "+why]++
-				break
-			}
-		}
-		g.logMu.Unlock()
-		if h.Latest != nil && wrong && h.Latest.BatchID < *h.InconsistentAt {
-			counts["gateway: INCONSISTENT above a replaced batch it calls verified"]++
-		}
+		counts["gateway: INCONSISTENT after a reorg it missed"]++
 		g.close()
+		if err := os.RemoveAll(g.dir); err != nil {
+			fail("%v", err)
+		}
+		g.missed = false
 		g.open(true)
-		if h, _, _ := g.head(); h.Status == gateway.StatusInconsistent {
-			counts["gateway: INCONSISTENT again at boot, cache removed"]++
-			g.close()
-			if err := os.RemoveAll(g.dir); err != nil {
-				fail("%v", err)
-			}
-			g.taken = taken
-			g.open(true)
-		}
 	case wrong && h.Status == gateway.StatusOK:
-		if taken == g.taken {
-			fail("latest is batch %d with input %d, which Settlement does not have", h.Latest.BatchID, h.Latest.LastInputSeq)
-		}
-		counts["gateway: OK with a replaced batch at latest"]++
+		fail("latest is batch %d with input %d, which Settlement does not have:\n%s", h.Latest.BatchID, h.Latest.LastInputSeq, g.tail(12))
 	}
 }
 
@@ -600,11 +575,6 @@ func (g *worldGateway) compare(counts map[string]int, fail func(string, ...any),
 	_, b := fresh.answers()
 	for _, n := range names {
 		if a[n] != b[n] {
-			// Until the chain goes on, the gateway cannot know.
-			if !end && g.w.taken != g.taken {
-				counts["gateway: answers differ after a reorg"]++
-				return
-			}
 			fail("%s\n has %.600s\nwant %.600s\n%s\n--\n%s", n, a[n], b[n], g.tail(12), fresh.tail(6))
 		}
 	}
@@ -616,7 +586,7 @@ func (g *worldGateway) compare(counts map[string]int, fail func(string, ...any),
 	if old.Pending != nil && old.Latest != nil && old.Pending.BatchID > old.Latest.BatchID {
 		counts["gateway: comparisons with pending batches"]++
 	}
-	// The executor's newest batch has to be the pending one.
+	// The executor can have batches above one the gateway still waits for.
 	pos, ok, err := recovery.ReadCursor(recovery.ResolveLayout(g.files, 1))
 	if err == nil && ok && g.w.onChain(pos) && pos != g.w.behind && old.Pending != nil && old.Pending.BatchID+1 < pos.NextBatchID {
 		counts["gateway: pending is below the executor's newest batch"]++

@@ -141,7 +141,6 @@ type stfWorld struct {
 	nextIn   int      // the first input no accepted batch has
 
 	reorgs atomic.Uint64
-	taken  int // how many confirmed batches the reorgs took back
 }
 
 func (w *stfWorld) chance(percent int) bool { return w.random.Intn(100) < percent }
@@ -546,9 +545,6 @@ func (w *stfWorld) reorg(parent uint64) (retracted int) {
 		kept++
 	}
 	retracted = len(w.at) - kept
-	if n := int(w.confirmed()); n > kept {
-		w.taken += n - kept
-	}
 	w.reorgs.Add(1)
 	// Settlement receives some of the sends in another order.
 	for i := 1; i < len(w.sends); i++ {
