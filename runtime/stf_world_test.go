@@ -139,6 +139,9 @@ type stfWorld struct {
 	accepted []*definition.BatchEntry
 	at       []uint64 // the height each was accepted at
 	nextIn   int      // the first input no accepted batch has
+
+	reorgs atomic.Uint64
+	taken  int // how many confirmed batches the reorgs took back
 }
 
 func (w *stfWorld) chance(percent int) bool { return w.random.Intn(100) < percent }
@@ -543,6 +546,20 @@ func (w *stfWorld) reorg(parent uint64) (retracted int) {
 		kept++
 	}
 	retracted = len(w.at) - kept
+	if n := int(w.confirmed()); n > kept {
+		w.taken += n - kept
+	}
+	w.reorgs.Add(1)
+	// Settlement receives some of the sends in another order.
+	for i := 1; i < len(w.sends); i++ {
+		a, b := &w.sends[i-1], &w.sends[i]
+		if a.received == b.received && a.received > parent && w.chance(30) {
+			a.sent, b.sent = b.sent, a.sent
+			a.block, b.block = b.block, a.block
+			a.chunked, b.chunked = b.chunked, a.chunked
+			a.sources, b.sources = b.sources, a.sources
+		}
+	}
 	w.accepted, w.at, w.nextIn = w.accepted[:kept], w.at[:kept], 0
 	w.seal(parent + 1)
 	if kept > 0 {
@@ -623,7 +640,11 @@ func (w *stfWorld) accept(cfg Config) (own bool) {
 	defer w.mu.Unlock()
 	id := uint64(len(w.accepted))
 	end := w.nextIn
-	for end < len(w.inputs) && w.received[end] < w.frontier && end-w.nextIn < batch.MaxBatchInputs {
+	below := w.frontier
+	if w.frontier > 1 && w.chance(40) {
+		below++ // with inputs received in the momentum that accepts it
+	}
+	for end < len(w.inputs) && w.received[end] < below && end-w.nextIn < batch.MaxBatchInputs {
 		end++
 	}
 	if end == w.nextIn {
@@ -947,6 +968,11 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 	fail := func(format string, args ...any) {
 		t.Fatalf("world %d: "+format, append([]any{seed}, args...)...)
 	}
+	var gateways *worldGateways
+	if os.Getenv("STF_GATEWAY") != "" {
+		gateways = newGateways(w, dir, counts, fail)
+		defer gateways.close()
+	}
 	check := func() {
 		select {
 		case err := <-r.done:
@@ -968,6 +994,9 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 	}
 	for w.nextIn < len(w.inputs) || w.confirmed() < uint64(len(w.accepted)) {
 		check()
+		if gateways != nil {
+			gateways.step(r)
+		}
 		if w.frontier < heights+depth || w.nextIn == len(w.inputs) || w.chance(20) {
 			w.advance(1 + uint64(w.random.Intn(3)))
 		}
@@ -1060,6 +1089,9 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 	r.stop(false)
 	if i := differs(t, layout, w.accepted); i >= 0 {
 		fail("record %d differs from the accepted batch", i)
+	}
+	if gateways != nil {
+		gateways.end()
 	}
 	for i, e := range w.accepted {
 		if _, err := os.Stat(recovery.BundlePath(layout.Bundles, e.DaHash)); err != nil {
