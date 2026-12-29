@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/zenon-network/go-zenon/common/types"
+	"github.com/zenon-network/go-zenon/vm/embedded/definition"
 
 	"github.com/Zeno-L2/zeno-executor/internal/batch"
 	"github.com/Zeno-L2/zeno-executor/internal/codec"
@@ -27,6 +28,11 @@ type acceptKey struct {
 // Settlement had accepted by there, as this executor has them
 // (recovery.STF.NextAnchor). A read of Settlement that fails leaves the
 // anchor where it is until the next pass.
+//
+// The state at that depth only says how many batches it has. That they are
+// this executor's was read before, maybe on a chain that is gone by now
+// (unlessReplaced). The anchor cannot move back, so acceptStep compares
+// them again before it moves, and ends the run when they are others.
 func (l *loop) acceptStep() error {
 	stf, rec, layout := l.stf, l.rcfg.STF, l.rcfg.Layout
 	if stf == nil || stf.Busy() {
@@ -56,6 +62,25 @@ func (l *loop) acceptStep() error {
 		}
 		if to, ok, err = rec.NextAnchor(layout, deep.Height, min(key.next, accepted)); err != nil {
 			return err
+		}
+	}
+	if ok {
+		var away error
+		same, err := l.stillAccepted(rec.Anchored(), to.NextBatchID, func(id uint64) ([]*definition.BatchEntry, error) {
+			_, entries, err := l.cfg.Cursor.AcceptedEntries(l.cfg.DomainID, id)
+			if err != nil && !errors.Is(err, recovery.ErrHalted) {
+				away = err
+			}
+			return entries, err
+		})
+		if away != nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !same {
+			return errReplaced
 		}
 	}
 	if ok {

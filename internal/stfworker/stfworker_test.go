@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -59,7 +61,7 @@ func TestAccept(t *testing.T) {
 		{"a root it does not hold", [][]byte{fail(1)}, ErrFault},
 		{"refused", [][]byte{fail(2)}, ErrFault},
 		{"halted", [][]byte{fail(3)}, ErrFault},
-		{"the state cannot be written", [][]byte{fail(failedUnavailable)}, ErrGone},
+		{"the state cannot be written", [][]byte{fail(4)}, ErrGone},
 		{"closed", nil, ErrGone},
 		{"cut", [][]byte{frame(kindAccepted, root[:])[:20]}, ErrGone},
 		{"short", [][]byte{frame(kindAccepted, root[:31])}, ErrFault},
@@ -365,6 +367,31 @@ func TestWriteToAnSTFWorkerThatEnded(t *testing.T) {
 			t.Errorf("%s: Begin = %v, want %v", tc.name, err, tc.want)
 		}
 		_, _ = conn.Close(), ours.Close()
+	}
+}
+
+// TestStartEndsAnSTFWorkerItCannotUse has a program that answers Open with
+// something else and would run on.
+func TestStartEndsAnSTFWorkerItCannotUse(t *testing.T) {
+	dir := t.TempDir()
+	answer, pid, program := filepath.Join(dir, "answer"), filepath.Join(dir, "pid"), filepath.Join(dir, "program")
+	script := "#!/bin/sh\necho $$ > '" + pid + "'\n/bin/cat '" + answer + "' >&3\nexec /bin/cat <&3 >/dev/null\n"
+	if err := errors.Join(os.WriteFile(answer, frame(kindAccepted, make([]byte, 32)), 0o600), os.WriteFile(program, []byte(script), 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Start(Config{Binary: program, NetworkName: "testnet", Directory: dir}); !errors.Is(err, ErrFault) {
+		t.Fatalf("Start = %v, want ErrFault", err)
+	}
+	text, err := os.ReadFile(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := strconv.Atoi(strings.TrimSpace(string(text)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(id, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("process %d after Start: %v, want none", id, err)
 	}
 }
 

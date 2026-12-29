@@ -244,13 +244,25 @@ func TestAlignedCommitAtBufferEnd(t *testing.T) {
 		t.Fatalf("cursor = %+v, want it at the last accepted batch's input %d", pos, nat[len(nat)-1].LastInputSeq)
 	}
 
-	// At the tip the run idles: one fetch for the window and one at the crossing, then none.
+	// At the tip the run idles: one fetch for the window and one at the crossing, then none. On an
+	// STF worker each move of the durable root is one more, and the last of them is over by then.
+	want := 2
+	if onSTF() {
+		l.waitFor("the durable root at batch 9", func() bool { return anchorOf(t, cfg).NextBatchID == 10 })
+		l.settle()
+		cur.mu.Lock()
+		want = cur.acceptedCalls
+		cur.mu.Unlock()
+		if want > 2+len(nat) {
+			t.Fatalf("AcceptedEntries called %d times for %d batches", want, len(nat))
+		}
+	}
 	holdsNextBatchID(t, cfg, uint64(len(nat)))
 	cur.mu.Lock()
 	calls := cur.acceptedCalls
 	cur.mu.Unlock()
-	if calls != 2 {
-		t.Fatalf("AcceptedEntries called %d times, want 2", calls)
+	if calls != want {
+		t.Fatalf("AcceptedEntries called %d times, want %d", calls, want)
 	}
 	if err := l.stop(); err != nil {
 		t.Fatalf("Run: %v", err)

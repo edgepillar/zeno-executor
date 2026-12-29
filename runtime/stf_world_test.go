@@ -122,6 +122,17 @@ type stfWorld struct {
 	// up to just below the cursor.
 	kept atomic.Uint64
 
+	// ahead, when set, runs once, before the first answer about a momentum
+	// above the height above.
+	ahead atomic.Pointer[func()]
+	above uint64
+	// behind is the cursor at the last reorg ahead of the executor. While it
+	// stays there, the executor may have re-cut its batches after the chain
+	// before, and not have said so. Were one of those from before that
+	// accepted now, it would halt: it takes a batch of its own pillar that
+	// it does not have for a fault, and rightly so in every other case.
+	behind recovery.Position
+
 	mu       sync.Mutex
 	frontier uint64
 	depth    uint64
@@ -139,6 +150,11 @@ func (w *stfWorld) FrontierHeight() (uint64, error) {
 }
 
 func (w *stfWorld) DetailedMomentumsByHeight(height, count uint64) ([]*nom.DetailedMomentum, error) {
+	if height > w.above {
+		if f := w.ahead.Swap(nil); f != nil {
+			(*f)()
+		}
+	}
 	from := min(height-1, uint64(len(w.moms)))
 	return w.moms[from:min(from+count, uint64(len(w.moms)))], nil
 }
@@ -618,7 +634,7 @@ func (w *stfWorld) accept(cfg Config) (own bool) {
 	// After a reorg the records are those of the other chain until the
 	// executor has rolled back.
 	pos, here, err := recovery.ReadCursor(layout)
-	here = err == nil && here && w.onChain(pos)
+	here = err == nil && here && w.onChain(pos) && pos != w.behind
 	if rec, ok, err := recovery.ReadBatchRecord(layout, id); err == nil && ok && here && w.chance(60) && rec.FirstInputSeq == w.inputs[w.nextIn].Ctx.GlobalInputIndex {
 		for end = w.nextIn; w.inputs[end].Ctx.GlobalInputIndex != rec.LastInputSeq; {
 			end++
@@ -748,7 +764,7 @@ func (r *worldRun) stop(kill bool) {
 	}
 	select {
 	case err := <-r.done:
-		if !r.synced(err) && (errors.Is(err, recovery.ErrHalted) || !kill && err != nil && !errors.Is(err, recovery.ErrSourceUnavailable)) {
+		if !errors.Is(err, errReplaced) && !r.synced(err) && (errors.Is(err, recovery.ErrHalted) || !kill && err != nil && !errors.Is(err, recovery.ErrSourceUnavailable)) {
 			r.w.t.Fatalf("Run: %v", err)
 		}
 	case <-time.After(20 * time.Second):
@@ -832,6 +848,60 @@ func (r *worldRun) reorg(counts map[string]int) int {
 	return 1
 }
 
+// reorgAhead starts the stopped executor behind a chain that went on, and
+// replaces that chain above everything the executor has consumed, right
+// after it has compared its batches with those accepted there. It rolls
+// nothing back and is told nothing. It returns 0 when there is no cursor to
+// do it for, or when the executor asks for no further momentum.
+func (r *worldRun) reorgAhead(counts map[string]int) (reorgs int) {
+	w := r.w
+	pos, ok, err := recovery.ReadCursor(recovery.ResolveLayout(r.cfg.StoragePath, 1))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if !ok || pos.MomentumHeight > w.heights || !w.onChain(pos) {
+		r.start()
+		return 0
+	}
+	for range 1 + w.random.Intn(8) {
+		w.advance(1)
+		if w.chance(50) {
+			w.accept(r.cfg)
+		}
+	}
+	lowest := max(pos.MomentumHeight, w.frontier-min(w.frontier, finality+w.depth))
+	parent := lowest + uint64(w.random.Intn(int(w.frontier-lowest)))
+	replaced := make(chan struct{})
+	replace := func() {
+		if pos.MomentumHeight < r.top {
+			r.again = true
+		}
+		counts["accepted batches taken back"] += w.reorg(parent)
+		w.behind = pos
+		// The other member goes on in the momenta that are new.
+		top := w.frontier
+		for w.frontier = parent + 1; w.frontier < top; w.frontier++ {
+			if w.chance(60) {
+				w.accept(r.cfg)
+			}
+		}
+		close(replaced)
+	}
+	w.above = pos.MomentumHeight
+	w.ahead.Store(&replace)
+	r.start()
+	select {
+	case <-replaced:
+		return 1
+	case <-time.After(300 * time.Millisecond):
+	}
+	if w.ahead.Swap(nil) == nil {
+		<-replaced
+		return 1
+	}
+	return 0
+}
+
 func envInt(name string, or int) int {
 	if n, err := strconv.Atoi(os.Getenv(name)); err == nil {
 		return n
@@ -880,7 +950,9 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 	check := func() {
 		select {
 		case err := <-r.done:
-			if !r.synced(err) {
+			if errors.Is(err, errReplaced) {
+				counts["runs a reorg ahead ended"]++
+			} else if !r.synced(err) {
 				if errors.Is(err, recovery.ErrHalted) || !errors.Is(err, recovery.ErrSourceUnavailable) {
 					fail("Run ended: %v", err)
 				}
@@ -933,6 +1005,10 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 			r.start()
 			time.Sleep(time.Duration(w.random.Intn(30)) * time.Millisecond)
 		}
+		if w.frontier > 6 && w.chance(reorgs) {
+			r.stop(false)
+			counts["reorgs ahead of the executor"] += r.reorgAhead(counts)
+		}
 		if w.chance(8) {
 			kill := binary != "" && w.chance(50)
 			r.stop(kill)
@@ -947,7 +1023,16 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 	// The executor has to end with exactly the accepted batches.
 	layout := recovery.ResolveLayout(dir, 1)
 	deadline := time.Now().Add(20 * time.Second)
+	// Nothing more is accepted, so nothing tells the executor when a reorg
+	// ahead of it replaced batches it had matched. A restart does.
+	restart := time.Now().Add(500 * time.Millisecond)
 	for {
+		if w.behind.MomentumHeight > 0 && time.Now().After(restart) {
+			r.stop(false)
+			r.start()
+			counts["restarts at the end"]++
+			w.behind, restart = recovery.Position{}, deadline
+		}
 		check()
 		pos, ok, err := recovery.ReadCursor(layout)
 		if err != nil {
