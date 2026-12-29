@@ -37,22 +37,33 @@ import (
 // echoModule is a contract that returns its payload as its effects: the
 // payload stands behind the 254 bytes of the frame.
 func echoModule(nonce byte) []byte {
-	leb := func(v int64) (b []byte) {
-		for {
-			c := byte(v & 0x7f)
-			v >>= 7
-			if v == 0 && c&0x40 == 0 {
-				return append(b, c)
-			}
-			b = append(b, c|0x80)
-		}
-	}
-	section := func(id byte, body []byte) []byte { return append([]byte{id, byte(len(body))}, body...) }
 	// i64.const 254<<32; local.get 1; i32.const 254; i32.sub;
 	// i64.extend_i32_u; i64.or
-	body := append([]byte{0x00, 0x42}, leb(254<<32)...)
+	body := append([]byte{0x42}, leb(254<<32)...)
 	body = append(append(body, 0x20, 0x01, 0x41), leb(254)...)
-	body = append(body, 0x6B, 0xAD, 0x84, 0x0B)
+	return module(nonce, append(body, 0x6B, 0xAD, 0x84))
+}
+
+// revertModule is a contract that ends every call with the abort code nonce.
+func revertModule(nonce byte) []byte {
+	return module(nonce, append([]byte{0x42}, leb(-int64(nonce))...))
+}
+
+func leb(v int64) (b []byte) {
+	for {
+		c := byte(v & 0x7f)
+		v >>= 7
+		if v == 0 && c&0x40 == 0 || v == -1 && c&0x40 != 0 {
+			return append(b, c)
+		}
+		b = append(b, c|0x80)
+	}
+}
+
+// module is a contract whose code is body, with nonce in its memory.
+func module(nonce byte, body []byte) []byte {
+	section := func(id byte, body []byte) []byte { return append([]byte{id, byte(len(body))}, body...) }
+	body = append(append([]byte{0x00}, body...), 0x0B)
 	out := []byte{0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00}
 	out = append(out, section(1, []byte{0x01, 0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7E})...)
 	out = append(out, section(3, []byte{0x01, 0x00})...)
@@ -375,7 +386,11 @@ func newSTFWorld(t *testing.T, seed int64, heights uint64, depth uint64) *stfWor
 		switch {
 		case n == 0 || w.chance(6):
 			metadata := codec.ContractMetadata{Version: codec.ContractMetadataVersion, UpgradePolicy: codec.PolicyImmutable}.Encode()
-			payload := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: metadata, Bytecode: echoModule(byte(len(contracts)))}.Encode()
+			code := echoModule(byte(len(contracts)))
+			if n > 0 && w.chance(15) {
+				code = revertModule(1 + byte(len(contracts)))
+			}
+			payload := codec.DeployerCall{Op: codec.DeployerDeploy, Metadata: metadata, Bytecode: code}.Encode()
 			hash := types.NewHash(payload)
 			start := send(p.sent, from, definition.SettlementChunkedInputStartMethodName, codec.AssetID{}, 0, uint32(1), codec.WasmDeployer, uint64(5_000_000), hash, uint64(len(payload)), uint32(1))
 			chunk := send(p.sent, from, definition.SettlementChunkedInputChunkMethodName, codec.AssetID{}, 0, uint32(1), hash, uint32(0), types.NewHash(payload), payload)

@@ -83,6 +83,25 @@ func writeConfig(t *testing.T, m map[string]any) string {
 	return path
 }
 
+func TestLoadConfigSTFWorker(t *testing.T) {
+	binary := validBinary(t)
+	m := baseConfig(t.TempDir(), binary)
+	worker0(m)["stfWorkerBinary"] = binary
+	cfg, err := LoadConfig(writeConfig(t, m))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got := cfg.workerConfig(cfg.Workers[0]).STFWorkerBinary; got != binary {
+		t.Errorf("the worker is told of the STF worker %q, want %q", got, binary)
+	}
+	for _, bad := range []string{"relative", "/no/such/program", t.TempDir()} {
+		worker0(m)["stfWorkerBinary"] = bad
+		if _, err := LoadConfig(writeConfig(t, m)); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "workers[0].stfWorkerBinary") {
+			t.Errorf("%s: LoadConfig = %v, want ErrConfig that names the field", bad, err)
+		}
+	}
+}
+
 func TestLoadConfigValid(t *testing.T) {
 	storage := t.TempDir()
 	binary := validBinary(t)

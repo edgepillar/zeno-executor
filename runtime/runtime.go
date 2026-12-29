@@ -292,7 +292,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 		if stf, err = r.cfg.StartSTF(layout.State); err != nil {
 			return fmt.Errorf("runtime: STF worker: %w", err)
 		}
-		defer func() { stf.Close() }()
+		defer stf.Close()
 		rcfg.STF = &recovery.STF{
 			Genesis: stf.Genesis(),
 			Anchor:  stf.Anchor(),
@@ -300,18 +300,6 @@ func (r *Runtime) Run(ctx context.Context) error {
 				return r.cfg.catchUp(stf, executor, bundles, receipts, from, records, inputs)
 			},
 			WriteInputs: func(w io.Writer, from, last uint64) error { return stf.WriteInputs(w, from, last) },
-			StartOver: func() (types.Hash, error) {
-				stf.Close()
-				if err := os.RemoveAll(layout.State); err != nil {
-					return types.Hash{}, fmt.Errorf("%w: remove the STF worker's state: %w", recovery.ErrTransient, err)
-				}
-				next, err := r.cfg.StartSTF(layout.State)
-				if err != nil {
-					return types.Hash{}, fmt.Errorf("%w: STF worker: %w", recovery.ErrTransient, err)
-				}
-				stf = next
-				return stf.Anchor(), nil
-			},
 		}
 	}
 	ready, err := recovery.Boot(rcfg)

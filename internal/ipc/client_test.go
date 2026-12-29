@@ -299,6 +299,61 @@ func TestClientAcceptedAt(t *testing.T) {
 	}
 }
 
+func TestClientProveCaps(t *testing.T) {
+	c, b := readyClient(t)
+	defer b.Close()
+	assets := []codec.AssetID{{31: 1}, {31: 2}}
+	read := ledger.CapRead{Caps: []ledger.CapProof{{Value: make([]byte, 32), Proof: []byte{1}}, {Proof: []byte{2}}}}
+	read.Header.Version, read.Header.Height = 3, 9
+	got := make(chan Message, 1)
+	answer := func(m Message) {
+		go func() {
+			got <- recvFrom(t, b, Worker)
+			sendFrom(t, b, m)
+		}()
+	}
+	for _, height := range []uint64{9, 1} {
+		answer(CapProofs{Read: read})
+		if r, err := c.ProveCaps(1, height, types.Hash{0x0A}, assets); err != nil || !reflect.DeepEqual(r, read) {
+			t.Fatalf("ProveCaps = %+v, %v; want %+v", r, err, read)
+		}
+		if req, want := <-got, (CapProofRequest{Height: height, Hash: types.Hash{0x0A}, Assets: assets}); !reflect.DeepEqual(req, want) {
+			t.Fatalf("supervisor received %+v, want %+v", req, want)
+		}
+	}
+	for name, at := range map[string][3]uint64{"domain 2": {2, 9, 2}, "height 0": {1, 0, 2}, "no assets": {1, 9, 0}, "17 assets": {1, 9, 17}} {
+		if _, err := c.ProveCaps(uint32(at[0]), at[1], types.Hash{}, make([]codec.AssetID, at[2])); err == nil || c.Broken() != nil {
+			t.Fatalf("%s: err = %v, Broken() = %v; want a plain error", name, err, c.Broken())
+		}
+	}
+	for _, kind := range []SourceErrorKind{SourceHalted, SourceUnavailable} {
+		answer(SourceError{Kind: kind, Message: "x"})
+		_, err := c.ProveCaps(1, 9, types.Hash{}, assets)
+		<-got
+		if halted := errors.Is(err, recovery.ErrHalted); err == nil || halted != (kind == SourceHalted) || c.Broken() != nil {
+			t.Fatalf("kind %d: err = %v, Broken() = %v", kind, err, c.Broken())
+		}
+	}
+	for name, m := range map[string]Message{"a frontier": Frontier{Height: 1}, "two caps for one asset": CapProofs{Read: read}} {
+		c, b := readyClient(t)
+		defer b.Close()
+		go func() {
+			recvFrom(t, b, Worker)
+			sendFrom(t, b, m)
+		}()
+		if _, err := c.ProveCaps(1, 9, types.Hash{}, assets[:1]); !errors.Is(err, ErrChannel) {
+			t.Fatalf("answered by %s: err = %v, want ErrChannel", name, err)
+		}
+		if _, err := c.ProveCaps(1, 9, types.Hash{}, assets); err == nil || err != c.Broken() {
+			t.Fatalf("after %s: err = %v, want %v", name, err, c.Broken())
+		}
+	}
+	// Before the Config frame the client knows no domain.
+	if _, err := NewClient(nil, nil).ProveCaps(0, 9, types.Hash{}, assets); err == nil {
+		t.Fatal("ProveCaps without a domain")
+	}
+}
+
 func TestClientCap(t *testing.T) {
 	c, b := readyClient(t)
 	defer b.Close()

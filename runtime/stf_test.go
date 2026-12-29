@@ -10,10 +10,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/zenon-network/go-zenon/chain/nom"
 	"github.com/zenon-network/go-zenon/common/types"
 
+	"github.com/Zeno-L2/zeno-executor/internal/batch"
+	"github.com/Zeno-L2/zeno-executor/internal/codec"
+	"github.com/Zeno-L2/zeno-executor/internal/ledger"
 	"github.com/Zeno-L2/zeno-executor/internal/recovery"
 	"github.com/Zeno-L2/zeno-executor/internal/workerproc"
 )
@@ -169,15 +173,7 @@ func TestAFalseAnswerHalts(t *testing.T) {
 	if !onSTF() {
 		t.Skip("STF_WORKER names no STF worker")
 	}
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	liar := filepath.Join(t.TempDir(), "liar")
-	script := fmt.Sprintf("#!/bin/sh\nSTF_LIAR_FOR='%s' exec '%s' -test.run='^TestFalseAnswers$'\n", os.Getenv("STF_WORKER"), self)
-	if err := os.WriteFile(liar, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	liar := liarAbout(t, "input")
 	for _, honest := range []uint64{0, 2} { // batches before the liar starts
 		t.Run(fmt.Sprintf("after %d batches", honest), func(t *testing.T) {
 			lowerCommitInterval(t, 1)
@@ -206,9 +202,186 @@ func TestAFalseAnswerHalts(t *testing.T) {
 	}
 }
 
-// TestFalseAnswers is the program of TestAFalseAnswerHalts: it stands
-// between a domain worker and its STF worker and changes each root after an
-// input.
+// TestAFalseAcceptHalts has the STF worker name another root than the one
+// it was to make durable. It did as it was told, so the next start, with one
+// that says so, finds it there and goes on.
+func TestAFalseAcceptHalts(t *testing.T) {
+	if !onSTF() {
+		t.Skip("STF_WORKER names no STF worker")
+	}
+	nat := naturalPerMomentum(t)
+	lowerCommitInterval(t, 1)
+	src := &chainSource{}
+	src.set(variedChain(15), 14)
+	cfg, _, _ := resyncConfig(t, src, nat, 0)
+	honest := cfg.StartSTF
+	cfg.StartSTF = starterOf(liarAbout(t, "accept"), cfg.DomainID)
+	l := startRun(t, cfg, src, scriptDomain{})
+	haltNames(t, l.exit(), "accepted in the place of")
+	at := anchorOf(t, cfg)
+	if at.MomentumHeight == 0 {
+		t.Fatal("stf.json does not say where the durable root was to go")
+	}
+
+	cfg.StartSTF = func(dir string) (*batch.STF, error) {
+		s, err := honest(dir)
+		if err == nil && s.Anchor() != at.PostStateRoot {
+			t.Errorf("the durable root is %s, want %s", s.Anchor(), at.PostStateRoot)
+		}
+		return s, err
+	}
+	l = startRun(t, cfg, src, scriptDomain{})
+	waitNextBatchID(t, cfg, 12)
+	l.waitFor("the durable root at batch 9", func() bool { return anchorOf(t, cfg).NextBatchID == 10 })
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run after the restart: %v", err)
+	}
+}
+
+// TestSecondReorgBelowTheCursor takes back the cursor's own momentum with a
+// second reorg, before the executor is where it was before the first. The
+// domain has inputs at heights 1, 5 and 13 only, so the first one, back to
+// height 11, leaves the cursor at height 5, where the durable root of an STF
+// worker is. The executor has no record of an older momentum, so it halts,
+// with either STF, and syncs anew once its directory is gone.
+func TestSecondReorgBelowTheCursor(t *testing.T) {
+	chain := func(salt func(uint64) byte) []*nom.DetailedMomentum {
+		return buildShape(1, 30, salt, func(h uint64) int {
+			if h == 1 || h == 5 || h == 13 {
+				return 2
+			}
+			return 0
+		})
+	}
+	first := chain(zeroSalt)
+	src := &chainSource{}
+	cfg := validConfig(t, src)
+	cur := &fakeCursor{}
+	cfg.Cursor = cur
+
+	l := startRun(t, cfg, src, scriptDomain{})
+	l.step(first, 1+cfg.ConfirmationDepth)
+	waitNextBatchID(t, cfg, 1)
+	l.step(first, 5+cfg.ConfirmationDepth)
+	waitNextBatchID(t, cfg, 2)
+	batch0, _ := recordAt(t, cfg, 0)
+	batch1, _ := recordAt(t, cfg, 1)
+	entries := entriesOf([]codec.BatchCommitment{batch0, batch1})
+	for _, e := range entries {
+		e.ExecutorPillar = cfg.PillarName
+	}
+	cur.accept(2, entries)
+	cur.mu.Lock()
+	cur.at = []uint64{3, 7}
+	cur.mu.Unlock()
+	l.step(first, 13+cfg.ConfirmationDepth)
+	l.waitFor("the last input", l.cursorHeight(13))
+	if onSTF() {
+		l.waitFor("the durable root at batch 1", func() bool { return anchorOf(t, cfg).MomentumHeight == 5 })
+	}
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	src.set(chain(saltFrom(12, 1)), 13)
+	cfg.RollbackReorg = []types.Hash{momHash(13, 0)}
+	l = startRun(t, cfg, src, scriptDomain{})
+	l.waitFor("the rollback", l.cursorHeight(5))
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run after the first reorg: %v", err)
+	}
+
+	cur.accept(1, entries[:1])
+	src.set(chain(saltFrom(4, 2)), 13+cfg.ConfirmationDepth)
+	cfg.RollbackReorg = []types.Hash{momHash(5, 0)}
+	l = startRun(t, cfg, src, scriptDomain{})
+	root := layoutOf(t, cfg).Root
+	haltNames(t, l.exit(), "the fork is below every momentum height", "remove "+root+" and re-sync")
+
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	l = startRun(t, cfg, src, scriptDomain{})
+	l.waitFor("the new chain's last input", l.cursorHeight(13))
+	if err := l.stop(); err != nil {
+		t.Fatalf("Run after the re-sync: %v", err)
+	}
+	requireExactRecord(t, cfg, 0, batch0)
+}
+
+// failingCaps fails as often as it is told and counts its calls.
+type failingCaps struct {
+	fails int
+	err   error
+	calls int
+}
+
+func (f *failingCaps) ProveCaps(uint32, uint64, types.Hash, []codec.AssetID) (ledger.CapRead, error) {
+	if f.calls++; f.calls <= f.fails {
+		return ledger.CapRead{}, f.err
+	}
+	return ledger.CapRead{Caps: make([]ledger.CapProof, 1)}, nil
+}
+
+func TestRetryCaps(t *testing.T) {
+	away, halted := errors.New("away"), fmt.Errorf("%w: x", recovery.ErrHalted)
+	for _, tc := range []struct {
+		fails int
+		err   error
+		calls int
+		want  error
+	}{{0, away, 1, nil}, {1, away, 2, nil}, {2, away, 3, nil}, {3, away, 3, away}, {9, away, 3, away}, {9, halted, 1, halted}} {
+		src := &failingCaps{fails: tc.fails, err: tc.err}
+		read, err := RetryCaps(src, recovery.RetryPolicy{SourceAttempts: 3, SourceInterval: time.Microsecond}).ProveCaps(1, 9, types.Hash{}, nil)
+		if !errors.Is(err, tc.want) || (err == nil) != (len(read.Caps) == 1) || src.calls != tc.calls {
+			t.Errorf("%d failures with %v: %v after %d calls, want %v after %d", tc.fails, tc.err, err, src.calls, tc.want, tc.calls)
+		}
+	}
+}
+
+// TestCapsComeFromOneSide requires a source of caps for the Go STF only: an
+// STF worker brings its own.
+func TestCapsComeFromOneSide(t *testing.T) {
+	cfg := validConfig(t, &chainSource{})
+	start := func(string) (*batch.STF, error) { return nil, errors.New("not here") }
+	for _, tc := range []struct {
+		name  string
+		caps  bool
+		start bool
+		want  bool
+	}{{"both", true, true, true}, {"the Go STF", true, false, true}, {"an STF worker", false, true, true}, {"neither", false, false, false}} {
+		c := cfg
+		c.StartSTF = nil
+		if tc.start {
+			c.StartSTF = start
+		}
+		if !tc.caps {
+			c.Caps = nil
+		}
+		if err := c.validate(); (err == nil) != tc.want || err != nil && !errors.Is(err, ErrConfig) {
+			t.Errorf("%s: validate = %v", tc.name, err)
+		}
+	}
+}
+
+// liarAbout is a program that passes everything between a domain worker and
+// the STF worker of STF_WORKER, but for what: the root after an "input", or
+// the root it says to "accept".
+func liarAbout(t *testing.T, what string) string {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	liar := filepath.Join(t.TempDir(), "liar")
+	script := fmt.Sprintf("#!/bin/sh\nSTF_LIAR_ABOUT=%s STF_LIAR_FOR='%s' exec '%s' -test.run='^TestFalseAnswers$'\n", what, os.Getenv("STF_WORKER"), self)
+	if err := os.WriteFile(liar, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return liar
+}
+
+// TestFalseAnswers is the program of liarAbout.
 func TestFalseAnswers(t *testing.T) {
 	name := os.Getenv("STF_LIAR_FOR")
 	if name == "" {
@@ -229,10 +402,12 @@ func TestFalseAnswers(t *testing.T) {
 		_, _ = io.Copy(ours, domainWorker)
 		os.Exit(0)
 	}()
-	const (
-		result = 0x83
-		root   = 1 + 8 + 4 + 2 + 8 + 32 // after the kind, the index, a length, and the result's version, index and first root
-	)
+	// The root after an input stands behind the kind, the index, a length, and
+	// the result's version, index and first root.
+	kind, root := byte(0x83), 1+8+4+2+8+32
+	if os.Getenv("STF_LIAR_ABOUT") == "accept" {
+		kind, root = 0x87, 1
+	}
 	for {
 		frame := make([]byte, 4)
 		if _, err := io.ReadFull(ours, frame); err != nil {
@@ -242,7 +417,7 @@ func TestFalseAnswers(t *testing.T) {
 		if _, err := io.ReadFull(ours, frame[4:]); err != nil {
 			os.Exit(0)
 		}
-		if frame[4] == result {
+		if frame[4] == kind {
 			frame[4+root] ^= 1
 		}
 		if _, err := domainWorker.Write(frame); err != nil {

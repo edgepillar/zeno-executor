@@ -469,6 +469,7 @@ func TestConfigStringsAtLimitRoundTrip(t *testing.T) {
 		StoragePath:       strings.Repeat("s", maxStoragePathLen),
 		MaxPendingBatches: 7,
 		GenesisStateRoot:  types.Hash{0x03},
+		STFWorkerBinary:   strings.Repeat("w", maxStoragePathLen),
 	}
 	enc, err := Encode(cfg)
 	if err != nil {
@@ -593,6 +594,53 @@ func TestWrongDirection(t *testing.T) {
 				t.Fatalf("%s read as the wrong side: err = %v, want ErrMalformed", c.name, err)
 			}
 		})
+	}
+}
+
+// TestCapProofBounds holds the frames of an STF worker's L1 reads to at
+// least one asset, no more than a batch can have, and a height above 0.
+func TestCapProofBounds(t *testing.T) {
+	proofs := func(n int) Message { return CapProofs{Read: ledger.CapRead{Caps: make([]ledger.CapProof, n)}} }
+	for name, m := range map[string]Message{
+		"one cap": proofs(1), "as many as a batch can have": proofs(codec.MaxAssetsPerBatch), "the first momentum": AcceptedAtRequest{Height: 1},
+	} {
+		enc, err := Encode(m)
+		if err != nil {
+			t.Errorf("%s: Encode: %v", name, err)
+			continue
+		}
+		side := Supervisor
+		if m.Type() == TypeAcceptedAtRequest {
+			side = Worker
+		}
+		if got, err := ReadMessage(bytes.NewReader(enc), side); err != nil || !reflect.DeepEqual(got, m) && len(got.(CapProofs).Read.Caps) != len(m.(CapProofs).Read.Caps) {
+			t.Errorf("%s: ReadMessage = %+v, %v", name, got, err)
+		}
+	}
+	for name, m := range map[string]Message{"no cap": proofs(0), "too many caps": proofs(codec.MaxAssetsPerBatch + 1), "height 0": AcceptedAtRequest{}} {
+		if _, err := Encode(m); err == nil {
+			t.Errorf("%s: Encode succeeded, want an error", name)
+		}
+	}
+	read := func(n int) []byte {
+		return append([]byte{byte(n)}, ledger.CapRead{Caps: make([]ledger.CapProof, n)}.Encode()...)
+	}
+	for name, f := range map[string]struct {
+		typ     Type
+		side    Side
+		payload []byte
+	}{
+		"no cap":        {TypeCapProofs, Supervisor, read(0)},
+		"too many caps": {TypeCapProofs, Supervisor, read(codec.MaxAssetsPerBatch + 1)},
+		"height 0":      {TypeAcceptedAtRequest, Worker, make([]byte, 40)},
+	} {
+		frame, err := assembleFrame(f.typ, f.payload, MaxFrame)
+		if err != nil {
+			t.Fatalf("%s: assembleFrame: %v", name, err)
+		}
+		if _, err := ReadMessage(bytes.NewReader(frame), f.side); !errors.Is(err, ErrMalformed) {
+			t.Errorf("%s: err = %v, want ErrMalformed", name, err)
+		}
 	}
 }
 

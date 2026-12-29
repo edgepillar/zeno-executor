@@ -38,10 +38,6 @@ type STF struct {
 	// WriteInputs writes the inputs from index from up to index last, as
 	// CatchUp reads them. It is called at a commit.
 	WriteInputs func(w io.Writer, from, last uint64) error
-	// StartOver ends the STF worker, removes its state and starts it
-	// again, and returns the root it is at then. It is called when
-	// nothing is committed, where the Go STF drops every snapshot.
-	StartOver func() (types.Hash, error)
 
 	// at is the position of the STF worker's anchor.
 	at Position
@@ -192,18 +188,10 @@ func dropInputs(l Layout, drop func(last uint64) bool) error {
 	return nil
 }
 
-// fresh starts a domain that has committed nothing. After a rollback to
-// genesis, or one that was cut short, the STF worker still has its old
-// state.
+// fresh starts a domain that has committed nothing. The STF worker's anchor
+// is then at genesis too: it only moves to committed positions, and no
+// rollback goes below it.
 func (s *STF) fresh(l Layout, spec types.Hash) error {
-	if s.Anchor != s.Genesis && s.StartOver != nil {
-		enter("the STF worker starts over")
-		root, err := s.StartOver()
-		if err != nil {
-			return err
-		}
-		s.Anchor = root
-	}
 	if s.Anchor != s.Genesis {
 		return halted("nothing is committed and the STF worker is at root %s: "+resyncRemedy, s.Anchor, l.Root)
 	}
@@ -287,9 +275,9 @@ func (s *STF) catchUp(l Layout, pos Position) error {
 }
 
 // rollback is Rollback with an STF worker. The STF worker has no state
-// before its anchor. A reorg that goes below that is deeper than
-// NextAnchor allows for, and takes the domain back to genesis, as it does
-// when no snapshot of the Go STF is old enough.
+// before its anchor, and forkParent, a momentum of the window, is never
+// below that (NextAnchor). It goes back to genesis when nothing was
+// committed up to forkParent, and the anchor is there then.
 func (s *STF) rollback(cfg Config, forkParent uint64) (Ready, error) {
 	l := cfg.Layout
 	j, err := s.locate(l, cfg.STFSpecHash)
@@ -302,7 +290,10 @@ func (s *STF) rollback(cfg Config, forkParent uint64) (Ready, error) {
 			to = p
 		}
 	}
-	if to.MomentumHeight == 0 || to.MomentumHeight < s.at.MomentumHeight {
+	if to.MomentumHeight < s.at.MomentumHeight {
+		return Ready{}, halted("the fork parent, height %d, is below the STF worker's durable root at height %d: "+resyncRemedy, forkParent, s.at.MomentumHeight, l.Root)
+	}
+	if to.MomentumHeight == 0 {
 		enter("ROLLBACK to genesis")
 		beforeRollbackCursor()
 		if err := os.Remove(l.Cursor); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -341,9 +332,11 @@ func (s *STF) rollback(cfg Config, forkParent uint64) (Ready, error) {
 // that is not accepted can be cut anew. A rollback from the cursor goes
 // back to deep at most, so what the anchor rests on, its inputs and that
 // its batches are accepted, outlives one. The rollback can move the cursor
-// back far below the fork parent. Another reorg before the cursor is where
-// it was can then take back either, which ends in a rollback to genesis
-// or, when only an acceptance is gone, in a halt.
+// back far below the fork parent, as far as the anchor. Another reorg
+// before the cursor is where it was can then take back either. When it
+// takes back the cursor's own momentum, the fork is below everything the
+// window has, and Boot halts, as it does without an STF worker. When only
+// an acceptance is gone, the re-cut of the accepted batches halts.
 func (s *STF) NextAnchor(l Layout, deep, accepted uint64) (Position, bool, error) {
 	j, _, err := readSTFJournal(l)
 	if err != nil {

@@ -168,8 +168,11 @@ type fakeSTF struct {
 	err  error
 }
 
-func (f fakeSTF) ProveCaps(uint32, uint64, types.Hash, []codec.AssetID) (ledger.CapRead, error) {
-	return ledger.CapRead{}, f.err
+func (f fakeSTF) ProveCaps(domainID uint32, height uint64, hash types.Hash, assets []codec.AssetID) (ledger.CapRead, error) {
+	if f.err == nil && (domainID != 1 || height != 9 || hash != types.Hash{0x0A}) {
+		return ledger.CapRead{}, errors.New("fake: another momentum")
+	}
+	return ledger.CapRead{Caps: make([]ledger.CapProof, len(assets))}, f.err
 }
 
 func (f fakeSTF) AcceptedAt(domainID uint32, height uint64, hash types.Hash) (uint64, error) {
@@ -198,6 +201,49 @@ func TestServeAcceptedAt(t *testing.T) {
 		if err != nil || got != tc.want {
 			t.Errorf("answer %+v, %v; want %+v", got, err, tc.want)
 		}
+	}
+}
+
+// TestServeSTFRequests sends the requests of a domain worker with an STF
+// worker twice each: the channel is still served after an answer.
+func TestServeSTFRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source fakeSTF
+	}{{"answers", fakeSTF{next: 7}}, {"errors", fakeSTF{err: errors.New("x")}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, w := newChannel(t)
+			st := &workerState{maxHeld: heldCap(defaultMaxPendingBatches), withdrawals: testStore(t, 1), now: time.Now, lastFrame: time.Now()}
+			done := runServe(t, s, WorkerConfig{DomainID: 1}, types.Address{}, Sources{STF: tc.source}, st)
+			for range 2 {
+				for _, m := range []ipc.Message{
+					ipc.CapProofRequest{Height: 9, Hash: types.Hash{0x0A}, Assets: make([]codec.AssetID, 2)},
+					ipc.AcceptedAtRequest{Height: 9, Hash: types.Hash{0x0A}},
+				} {
+					if err := ipc.WriteMessage(w, m); err != nil {
+						t.Fatalf("%T: %v", m, err)
+					}
+					got, err := ipc.ReadMessage(w, ipc.Supervisor)
+					if err != nil {
+						t.Fatalf("%T: %v", m, err)
+					}
+					right := false
+					switch v := got.(type) {
+					case ipc.CapProofs:
+						right = m.Type() == ipc.TypeCapProofRequest && len(v.Read.Caps) == 2
+					case ipc.Cursor:
+						right = m.Type() == ipc.TypeAcceptedAtRequest && v.NextBatchID == 7
+					case ipc.SourceError:
+						right = v.Kind == ipc.SourceUnavailable
+					}
+					if _, failed := got.(ipc.SourceError); !right || failed != (tc.source.err != nil) {
+						t.Fatalf("%T is answered by %+v", m, got)
+					}
+				}
+			}
+			w.Close()
+			_ = waitServe(t, done)
+		})
 	}
 }
 

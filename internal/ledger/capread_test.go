@@ -49,4 +49,15 @@ func TestCapReadRoundTrip(t *testing.T) {
 	if _, err := DecodeCapRead(b, 2); err == nil {
 		t.Fatal("a presence byte of 2 decodes")
 	}
+
+	// Nothing but a header, and proofs around the longest there is.
+	if _, err := DecodeCapRead(CapRead{}.Encode(), 0); err != nil {
+		t.Fatalf("a read of no asset: %v", err)
+	}
+	for length, ok := range map[int]bool{16 << 10: true, 16<<10 + 1: false} {
+		long := CapRead{Caps: []CapProof{{Proof: make([]byte, length)}}}.Encode()
+		if _, err := DecodeCapRead(long, 1); (err == nil) != ok {
+			t.Fatalf("a proof of %d bytes: %v", length, err)
+		}
+	}
 }
