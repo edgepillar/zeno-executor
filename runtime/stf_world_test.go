@@ -698,7 +698,10 @@ type worldRun struct {
 	// then have to be synced anew.
 	top   uint64
 	again bool
-	syncs int // how often it was
+	// replaced is how many reorgs there had been when a run last ended
+	// because one replaced accepted batches.
+	replaced uint64
+	syncs    int // how often it was
 }
 
 // checkRoom fails when the run went on without room.
@@ -973,6 +976,13 @@ func runWorld(t *testing.T, seed int64, binary string, counts map[string]int) {
 		select {
 		case err := <-r.done:
 			if errors.Is(err, errReplaced) {
+				// The next start follows what is there now. Ending again
+				// over the same chain would be a loop.
+				if n := w.reorgs.Load(); r.replaced == n {
+					fail("a second run ended over the reorg before: %v", err)
+				} else {
+					r.replaced = n
+				}
 				counts["runs a reorg ahead ended"]++
 			} else if !r.synced(err) {
 				if errors.Is(err, recovery.ErrHalted) || !errors.Is(err, recovery.ErrSourceUnavailable) {

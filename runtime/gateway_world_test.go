@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -555,11 +556,7 @@ func (g *worldGateway) compare(counts map[string]int, fail func(string, ...any),
 		g.open(true)
 	}()
 	if want.Status == gateway.StatusInconsistent {
-		counts["gateway: a new one is INCONSISTENT"]++
-		if end {
-			fail("a new gateway is INCONSISTENT:\n%s", fresh.tail(10))
-		}
-		return
+		fail("a new gateway is INCONSISTENT:\n%s", fresh.tail(10))
 	}
 	names, a := g.answers()
 	_, b := fresh.answers()
@@ -583,12 +580,17 @@ func (g *worldGateway) compare(counts map[string]int, fail func(string, ...any),
 	}
 }
 
+var pendingOf = regexp.MustCompile(`"pending":\{[^}]*\}`)
+
 // compareRemote asks a REMOTE gateway what the LOCAL one it copies knows.
 func (g *worldGateway) compareRemote(local *worldGateway, counts map[string]int, fail func(string, ...any)) {
 	names, a := g.answers()
 	_, b := local.answers()
 	for _, n := range names {
-		if strings.Contains(n, "pending") || strings.HasPrefix(n, "zeno_getHead") || strings.HasPrefix(n, "zeno_chainInfo") {
+		if strings.HasPrefix(n, "zeno_getHead") {
+			// It has no pending batches, and says nothing else that differs.
+			b[n] = pendingOf.ReplaceAllString(b[n], `"pending":null`)
+		} else if strings.Contains(n, "pending") || strings.HasPrefix(n, "zeno_chainInfo") {
 			continue
 		}
 		if a[n] != b[n] {
