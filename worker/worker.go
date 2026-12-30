@@ -107,6 +107,9 @@ func run(ctx context.Context, conn io.ReadWriter, newPlugin NewPlugin) int {
 	} else {
 		if plugin, err = newPlugin(cfg); err != nil {
 			log.Printf("new plugin: %v", err)
+			if recovery.DiskFailed(err) {
+				return 1
+			}
 			return ipc.ExitConfig
 		}
 
