@@ -2458,6 +2458,9 @@ func (d brokenDiskDomain) Apply(a domain.StateAccess, in domain.Input) (domain.E
 // plugin. A full or failing disk ends the run unhalted, and the next run
 // goes on; any other error of the domain halts it.
 func TestDiskFailureInTheDomainIsTransient(t *testing.T) {
+	if onSTF() {
+		t.Skip("the Go domain's own store")
+	}
 	for _, tc := range []struct {
 		err   error
 		halts bool
