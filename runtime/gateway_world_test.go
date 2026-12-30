@@ -258,10 +258,7 @@ type worldGateway struct {
 
 	logMu sync.Mutex
 	log   []string
-	// missed is set once the gateway was stopped before it had seen a
-	// reorg. Its index may then hold a batch that is no longer accepted.
-	missed bool
-	skip   atomic.Int64 // of the clock
+	skip  atomic.Int64 // of the clock
 
 	upstream string // of a REMOTE gateway
 	web      atomic.Pointer[gateway.Server]
@@ -351,7 +348,6 @@ func (g *worldGateway) poll(ctx context.Context) {
 func (g *worldGateway) close() {
 	g.cancel()
 	<-g.done
-	g.missed = g.missed || g.seen != g.w.reorgs.Load()
 	g.web.Store(nil)
 	if err := g.chain.Close(); err != nil {
 		g.w.t.Fatal(err)
@@ -368,8 +364,7 @@ func sameHead(b *gateway.BatchHead, e *definition.BatchEntry) bool {
 	return b.PostStateRoot == e.PostStateRoot && b.LastInputSeq == e.LastInputSeq
 }
 
-// check compares what the gateway says with Settlement. It removes the
-// cache of one that missed a reorg, as an operator has to.
+// check compares what the gateway says with Settlement.
 func (g *worldGateway) check(counts map[string]int, fail func(string, ...any)) {
 	w := g.w
 	var h gateway.Head
@@ -389,16 +384,7 @@ func (g *worldGateway) check(counts map[string]int, fail func(string, ...any)) {
 	}
 	switch {
 	case h.Status == gateway.StatusInconsistent:
-		if !g.missed {
-			fail("the gateway is INCONSISTENT at batch %d:\n%s", *h.InconsistentAt, g.tail(12))
-		}
-		counts["gateway: INCONSISTENT after a reorg it missed"]++
-		g.close()
-		if err := os.RemoveAll(g.dir); err != nil {
-			fail("%v", err)
-		}
-		g.missed = false
-		g.open(true)
+		fail("the gateway is INCONSISTENT at batch %d:\n%s", *h.InconsistentAt, g.tail(12))
 	case wrong && h.Status == gateway.StatusOK:
 		fail("latest is batch %d with input %d, which Settlement does not have:\n%s", h.Latest.BatchID, h.Latest.LastInputSeq, g.tail(12))
 	}
@@ -573,9 +559,6 @@ func (g *worldGateway) compare(counts map[string]int, fail func(string, ...any),
 		if end {
 			fail("a new gateway is INCONSISTENT:\n%s", fresh.tail(10))
 		}
-		return
-	}
-	if old.Status == gateway.StatusInconsistent && !end {
 		return
 	}
 	names, a := g.answers()
