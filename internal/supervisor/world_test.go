@@ -244,11 +244,13 @@ type subWorld struct {
 	salt     uint64
 	inputCap int // inputs each domain gets in all
 
-	lag      int  // how many momenta a node behind the endpoint is behind
-	behind   int  // how many the node that answers this call is
-	mixed    bool // each call can reach another node
-	poolSeen int  // how many later blocks such a node has in its pool
-	errs     int  // percent of calls that fail
+	lag      int                          // how many momenta a node behind the endpoint is behind
+	behind   int                          // how many the node that answers this call is
+	mixed    bool                         // each call can reach another node
+	poolSeen int                          // how many later blocks such a node has in its pool
+	oldCopy  bool                         // it pools the first version of a replaced block
+	replaced map[uint64]*nom.AccountBlock // the first version of each height
+	errs     int                          // percent of calls that fail
 	quiet    bool
 
 	dir   string
@@ -258,6 +260,7 @@ type subWorld struct {
 	work  map[uint32]*modelWorker
 
 	counts   map[string]int
+	again    string // what has to be logged next, after a receive was read again
 	sends    map[types.Hash]*sendInfo
 	trace    []string
 	logLimit int64
@@ -276,6 +279,10 @@ func (w *subWorld) logf(format string, args ...any) {
 
 // Write takes the supervisor's log.
 func (w *subWorld) Write(b []byte) (int, error) {
+	if w.again != "" && !strings.Contains(string(b), w.again) {
+		w.fail("a receive counts a second time: %s, want %q", b, w.again)
+	}
+	w.again = ""
 	w.trace = append(w.trace, fmt.Sprintf("[%d]    %s", len(w.chain), strings.TrimSpace(string(b))))
 	return len(b), nil
 }
@@ -331,6 +338,12 @@ func (w *subWorld) pooled() []*nom.AccountBlock {
 	}
 	all := append(append([]*nom.AccountBlock{}, w.account(uint64(len(w.chain)))...), w.pool...)
 	have := len(w.account(w.top()))
+	if have < len(all) && w.oldCopy {
+		// It refused the replacement and still pools what it was for.
+		if b := w.replaced[all[have].Height]; b != nil && b.PreviousHash == all[have].PreviousHash {
+			return []*nom.AccountBlock{b}
+		}
+	}
 	return all[have:min(len(all), have+w.poolSeen)]
 }
 
@@ -451,6 +464,10 @@ func (w *subWorld) insert(b *nom.AccountBlock) error {
 		if mine < its || mine == its && strings.Compare(b.Hash.String(), old.Hash.String()) >= 0 {
 			return errors.New("the pooled block has priority")
 		}
+		if w.replaced == nil {
+			w.replaced = map[uint64]*nom.AccountBlock{}
+		}
+		w.replaced[b.Height] = old
 	}
 	w.pool = append(append([]*nom.AccountBlock{}, all[len(stable):i]...), b)
 	return nil
@@ -1044,11 +1061,12 @@ func (w *subWorld) DetailedMomentumsByHeight(uint64, uint64) ([]*nom.DetailedMom
 
 // crashLog is the submission log of a process that can die at any write.
 // It also checks that a send with no outcome gives way only to a
-// replacement of itself, and that no receive gives two outcomes.
+// replacement of itself, and that a receive that gave its outcome does not
+// count again.
 type crashLog struct {
 	*fileLog
 	w    *subWorld
-	read map[types.Hash]bool // the sends whose receive this process read
+	read map[string]bool // the account heights and data whose receive this process read
 }
 
 func (l *crashLog) Sent(r SendRecord) error {
@@ -1068,10 +1086,12 @@ func (l *crashLog) Resolved(r SendRecord) error {
 	switch r.Outcome {
 	case OutcomeDropped, OutcomeSuperseded, OutcomeAbandoned:
 	default:
-		if l.read[r.Hash] {
-			l.w.fail("%s, send %s: a second outcome, %s", sendLabel(r), r.Hash, r.Outcome)
+		key := fmt.Sprint(r.Height, r.DataHash)
+		if l.read[key] {
+			l.w.again = fmt.Sprintf("send %s finished %s before", r.Hash, r.Outcome)
+			l.w.counts["receives read again"]++
 		}
-		l.read[r.Hash] = true
+		l.read[key] = true
 	}
 	l.w.tickCrash()
 	err := l.fileLog.Resolved(r)
@@ -1097,7 +1117,8 @@ func (w *subWorld) boot() {
 		w.fail("the submission log: %v", err)
 	}
 	lg.limit = w.logLimit
-	w.lg = &crashLog{lg, w, make(map[types.Hash]bool)}
+	w.lg = &crashLog{lg, w, make(map[string]bool)}
+	w.again = ""
 	w.sup.sub.now = func() time.Time { return w.clock }
 	w.sup.sub.resume(w.lg, lg.accepted, lg.unreadable)
 	for _, sl := range w.sup.slots {
@@ -1465,7 +1486,7 @@ func runSubWorld(t *testing.T, seed int64, counts map[string]int) {
 			if w.lag > 0 && w.chance(25) {
 				w.lag = 0
 			} else if w.lag == 0 && !w.level && w.r.Intn(150) == 0 {
-				w.lag, w.poolSeen = 1+w.r.Intn(5), w.r.Intn(4)
+				w.lag, w.poolSeen, w.oldCopy = 1+w.r.Intn(5), w.r.Intn(4), w.chance(50)
 				if w.chance(25) {
 					w.lag += w.r.Intn(20)
 				}
