@@ -597,7 +597,13 @@ type memReceipts map[types.Hash][]byte
 
 // reference executes every input with the Go STF, one batch each.
 func (w *stfWorld) reference() {
-	plugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: w.t.TempDir()})
+	// Not w.t.TempDir, which stays until the last chain: each reorg makes one.
+	dir, err := os.MkdirTemp("", "reference")
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	plugin, err := wasm.New(wasm.Config{NetworkName: "testnet", CodeStorePath: dir})
 	if err != nil {
 		w.t.Fatal(err)
 	}
