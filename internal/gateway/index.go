@@ -802,7 +802,9 @@ func (x *Index) takeBack(id uint64) error {
 			batch.Reset()
 		}
 	}
-	if err := it.Error(); err != nil {
+	if err := it.Error(); lerrors.IsCorrupted(err) {
+		return damaged([]byte(pfxSender), err)
+	} else if err != nil {
 		return err
 	}
 	batch.Delete([]byte(keyMetaSenders))
