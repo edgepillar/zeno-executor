@@ -545,6 +545,7 @@ func (l *loop) commitStep() error {
 		NextOrdinal:    cp.NextOrdinal,
 		Trail:          cp.Trail,
 		NextBatchID:    last.BatchID + 1,
+		Committed:      uint64(len(l.pending)),
 	}
 	window := make([]recovery.MomentumRef, len(recent))
 	for i, m := range recent {
