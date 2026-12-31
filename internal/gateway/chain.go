@@ -723,6 +723,16 @@ func (c *Chain) Poll(ctx context.Context) (err error) {
 			err = c.cfg.Index.condemn(err)
 		}
 	}()
+	// The head a boot loads moves it too: a subscriber can have read the
+	// empty one before.
+	before := c.Head()
+	defer func() {
+		if s := c.notify.Load(); s != nil {
+			if h := c.Head(); headChanged(before, h) {
+				s.headMoved(c, h)
+			}
+		}
+	}()
 	if c.boot != nil {
 		if err := c.boot(ctx); err != nil {
 			return err
@@ -736,14 +746,6 @@ func (c *Chain) Poll(ctx context.Context) (err error) {
 	if c.inconsistent() {
 		return nil
 	}
-	before := c.Head()
-	defer func() {
-		if s := c.notify.Load(); s != nil {
-			if h := c.Head(); headChanged(before, h) {
-				s.headMoved(c, h)
-			}
-		}
-	}()
 	id := c.cfg.DomainID
 	h, err := withDeadline(ctx, c.readTimeout, c.cfg.Settlement.ConfirmedHeight)
 	if err != nil {
