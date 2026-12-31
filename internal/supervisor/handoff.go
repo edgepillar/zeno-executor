@@ -570,7 +570,9 @@ func retryUnverified(w WorkerConfig, src Sources, st *workerState) error {
 				recordRetryFailure(w.DomainID, id, which, ferr, st)
 				return nil
 			}
-			stale = recut
+			if stale = recut; !stale {
+				err = fmt.Errorf("%w%s", err, ownBatchRemedy(st))
+			}
 		}
 		if !stale {
 			return fault(st, fmt.Errorf("%w: domain %d batch %d %s withdrawals differ from Settlement's accepted entry: %w", ErrInconsistent, w.DomainID, id, which, err))
