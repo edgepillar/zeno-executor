@@ -34,6 +34,7 @@ import (
 type gatewayL1 struct {
 	w     *stfWorld
 	flaky *atomic.Bool
+	down  *atomic.Bool // nothing is answered
 	n     *atomic.Int64
 	// last is the confirmed height it last answered.
 	last *atomic.Uint64
@@ -42,6 +43,9 @@ type gatewayL1 struct {
 var errAway = errors.New("the node is away")
 
 func (g gatewayL1) away() error {
+	if g.down.Load() {
+		return errAway
+	}
 	if g.flaky.Load() && g.n.Add(1)%211 == 210 {
 		return errAway
 	}
@@ -263,6 +267,8 @@ type worldGateway struct {
 
 	upstream string // of a REMOTE gateway
 	web      atomic.Pointer[gateway.Server]
+	load     *gatewayLoad  // its clients; nil without STF_LOAD
+	seenNow  atomic.Uint64 // seen, for the clients
 }
 
 // ServeHTTP serves the gateway's files while it runs.
@@ -279,7 +285,7 @@ func newGateway(w *stfWorld, files string, flaky bool) *worldGateway {
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	g := &worldGateway{w: w, files: files, dir: dir, l1: gatewayL1{w: w, flaky: new(atomic.Bool), n: new(atomic.Int64), last: new(atomic.Uint64)}}
+	g := &worldGateway{w: w, files: files, dir: dir, l1: gatewayL1{w: w, down: new(atomic.Bool), flaky: new(atomic.Bool), n: new(atomic.Int64), last: new(atomic.Uint64)}}
 	g.l1.flaky.Store(flaky)
 	return g
 }
@@ -299,6 +305,11 @@ func (g *worldGateway) tail(n int) string {
 // open boots the gateway; loop polls it on its own.
 func (g *worldGateway) open(loop bool) {
 	ctx, cancel := context.WithCancel(context.Background())
+	if loop && g.w.chance(envInt("STF_AWAY", 0)) {
+		// The node does not answer yet, so a poll has to finish the boot.
+		g.l1.down.Store(true)
+		time.AfterFunc(time.Duration(1+g.w.random.Intn(30))*time.Millisecond, func() { g.l1.down.Store(false) })
+	}
 	for try := 0; ; try++ {
 		d := gateway.DomainConfig{DomainID: 1, Source: "LOCAL", ExecutorStoragePath: g.files}
 		if g.upstream != "" {
@@ -320,6 +331,7 @@ func (g *worldGateway) open(loop bool) {
 	g.chain.SetClock(func() time.Time { return began.Add(300*time.Since(began) + time.Duration(g.skip.Load())) })
 	g.top = 0
 	g.cancel, g.done = cancel, make(chan struct{})
+	g.load.release()
 	if !loop {
 		close(g.done)
 		return
@@ -342,6 +354,7 @@ func (g *worldGateway) poll(ctx context.Context) {
 	// a reorg did.
 	if h := g.l1.last.Load(); g.err == nil && h >= g.top {
 		g.seen, g.top = began, h
+		g.seenNow.Store(began)
 	}
 	g.polls++
 }
@@ -349,6 +362,7 @@ func (g *worldGateway) poll(ctx context.Context) {
 func (g *worldGateway) close() {
 	g.cancel()
 	<-g.done
+	g.load.hold()
 	g.web.Store(nil)
 	if err := g.chain.Close(); err != nil {
 		g.w.t.Fatal(err)
@@ -392,7 +406,7 @@ func (g *worldGateway) check(counts map[string]int, fail func(string, ...any)) {
 }
 
 // call answers one JSON-RPC request.
-func call(s *gateway.Server, method, params string) string {
+func call(s http.Handler, method, params string) string {
 	req := httptest.NewRequest("POST", "/", strings.NewReader(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"%s","params":%s}`, method, params)))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
@@ -544,6 +558,7 @@ func (g *worldGateway) compare(counts map[string]int, fail func(string, ...any),
 	// It may keep the domain record for ten minutes.
 	g.skip.Add(int64(11 * time.Minute))
 	old := g.settle()
+	g.load.hold()
 	fresh := newGateway(g.w, g.files, false)
 	fresh.open(false)
 	want := fresh.settle()
@@ -633,12 +648,16 @@ func newGateways(w *stfWorld, files string, counts map[string]int, fail func(str
 	gs.web = httptest.NewServer(gs.local)
 	gs.remote.upstream = gs.web.URL
 	gs.remote.open(true)
+	if envInt("STF_LOAD", 0) > 0 {
+		gs.local.load, gs.remote.load = newLoad(gs.local), newLoad(gs.remote)
+	}
 	return gs
 }
 
 func (gs *worldGateways) close() {
 	for _, g := range []*worldGateway{gs.remote, gs.local} {
 		g.close()
+		g.load.close(gs.counts)
 		_ = os.RemoveAll(g.dir)
 	}
 	gs.web.Close()
@@ -650,6 +669,10 @@ func (gs *worldGateways) step(r *worldRun) {
 	w := gs.local.w
 	for _, g := range []*worldGateway{gs.local, gs.remote} {
 		g.check(gs.counts, gs.fail)
+		if w.chance(40) {
+			g.load.sync()
+		}
+		g.load.look(gs.fail)
 		if w.chance(8) {
 			g.close()
 			g.open(true)
@@ -668,6 +691,16 @@ func (gs *worldGateways) end() {
 	for _, g := range []*worldGateway{gs.local, gs.remote} {
 		g.waitEnd(gs.counts, gs.fail)
 	}
+	if filters, requests := envInt("STF_FILTER", 0), envInt("STF_FUZZ", 0); filters+requests > 0 {
+		for _, g := range []*worldGateway{gs.local, gs.remote} {
+			g.cancel()
+			<-g.done
+			filterGateway(g, filters, gs.counts, gs.fail)
+			fuzzGateway(g, requests, gs.counts, gs.fail)
+		}
+	}
 	gs.remote.compareRemote(gs.local, gs.counts, gs.fail)
 	gs.local.compare(gs.counts, gs.fail, true)
+	gs.local.load.look(gs.fail)
+	gs.remote.load.look(gs.fail)
 }

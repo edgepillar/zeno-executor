@@ -98,6 +98,7 @@ func (c capsAt) leaves() (paths []trie.Path, values [][]byte) {
 // batches of the Go STF over any range of its inputs, and what another
 // executor and the one under test had accepted.
 type stfWorld struct {
+	seed   int64
 	t      *testing.T
 	random *rand.Rand
 
@@ -139,6 +140,8 @@ type stfWorld struct {
 	accepted []*definition.BatchEntry
 	at       []uint64 // the height each was accepted at
 	nextIn   int      // the first input no accepted batch has
+	// ever is every batch that was accepted on some chain.
+	ever map[uint64][]*definition.BatchEntry
 
 	reorgs atomic.Uint64
 }
@@ -319,7 +322,7 @@ func small(v int) (out codec.U256) {
 
 // newSTFWorld builds the chain of a seed.
 func newSTFWorld(t *testing.T, seed int64, heights uint64, depth uint64) *stfWorld {
-	w := &stfWorld{t: t, random: rand.New(rand.NewSource(seed)), entries: map[uint64][]ledger.AssignmentEntry{}, depth: depth}
+	w := &stfWorld{seed: seed, t: t, random: rand.New(rand.NewSource(seed)), entries: map[uint64][]ledger.AssignmentEntry{}, depth: depth}
 	r := w.random
 	wide := codec.Phase1RuntimeConfig()
 	wide.MaxInputGas *= 2
@@ -670,6 +673,10 @@ func (w *stfWorld) accept(cfg Config) (own bool) {
 	e := entryOf(w.batchOf(id, w.nextIn, end))
 	e.ExecutorPillar = pillar
 	w.accepted, w.at, w.nextIn = append(w.accepted, e), append(w.at, w.frontier), end
+	if w.ever == nil {
+		w.ever = map[uint64][]*definition.BatchEntry{}
+	}
+	w.ever[id] = append(w.ever[id], e)
 	return own
 }
 
@@ -906,11 +913,18 @@ func (r *worldRun) reorgAhead(counts map[string]int) (reorgs int) {
 		w.behind = pos
 		// The other member goes on in the momenta that are new.
 		top := w.frontier
-		for w.frontier = parent + 1; w.frontier < top; w.frontier++ {
+		at := func(h uint64) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.frontier = h
+		}
+		for h := parent + 1; h < top; h++ {
+			at(h)
 			if w.chance(60) {
 				w.accept(r.cfg)
 			}
 		}
+		at(top)
 		close(replaced)
 	}
 	w.above = pos.MomentumHeight
