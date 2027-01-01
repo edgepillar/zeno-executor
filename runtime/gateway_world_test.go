@@ -571,6 +571,15 @@ func (g *worldGateway) compare(counts map[string]int, fail func(string, ...any),
 		g.open(true)
 	}()
 	if want.Status == gateway.StatusInconsistent {
+		// The executor was stopped while it cut its batches again. A gateway waits ten minutes
+		// for that, which pass here, and docs/gateway.md has it restarted afterwards.
+		at := *want.InconsistentAt
+		rec, ok, err := recovery.ReadBatchRecord(recovery.ResolveLayout(g.files, 1), at)
+		if err == nil && at < uint64(len(g.w.accepted)) && (!ok || rec.DAHash != g.w.accepted[at].DaHash || rec.LastInputSeq != g.w.accepted[at].LastInputSeq) &&
+			strings.Contains(fresh.tail(3), "the executor is re-cutting its batches") {
+			counts["gateway: no comparison in the middle of a re-cut"]++
+			return
+		}
 		fail("a new gateway is INCONSISTENT:\n%s", fresh.tail(10))
 	}
 	names, a := g.answers()

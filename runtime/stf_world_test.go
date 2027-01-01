@@ -658,10 +658,12 @@ func (w *stfWorld) accept(cfg Config) (own bool) {
 	pillar := "dev2"
 	layout := recovery.ResolveLayout(cfg.StoragePath, 1)
 	// After a reorg the records are those of the other chain until the
-	// executor has rolled back.
+	// executor has rolled back. A rollback writes the cursor first and
+	// then removes the records above it, which are no batches of its own
+	// any more.
 	pos, here, err := recovery.ReadCursor(layout)
 	here = err == nil && here && w.onChain(pos) && pos != w.behind
-	if rec, ok, err := recovery.ReadBatchRecord(layout, id); err == nil && ok && here && w.chance(60) && rec.FirstInputSeq == w.inputs[w.nextIn].Ctx.GlobalInputIndex {
+	if rec, ok, err := recovery.ReadBatchRecord(layout, id); err == nil && ok && here && id < pos.NextBatchID && w.chance(60) && rec.FirstInputSeq == w.inputs[w.nextIn].Ctx.GlobalInputIndex {
 		for end = w.nextIn; w.inputs[end].Ctx.GlobalInputIndex != rec.LastInputSeq; {
 			end++
 		}
