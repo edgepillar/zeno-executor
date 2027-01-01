@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -254,7 +255,7 @@ type subWorld struct {
 	quiet    bool
 
 	dir   string
-	clock time.Time
+	clock worldClock
 	sup   *Supervisor
 	lg    *crashLog
 	work  map[uint32]*modelWorker
@@ -270,6 +271,25 @@ type subWorld struct {
 var errWorldAway = errors.New("the node is away")
 
 type worldCrash struct{}
+
+// worldClock is the time of a world, which the supervisor's goroutines
+// read while the test moves it on.
+type worldClock struct {
+	mu sync.Mutex
+	at time.Time
+}
+
+func (c *worldClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.at
+}
+
+func (c *worldClock) add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.at = c.at.Add(d)
+}
 
 func (w *subWorld) chance(p int) bool { return w.r.Intn(100) < p }
 
@@ -1119,7 +1139,7 @@ func (w *subWorld) boot() {
 	lg.limit = w.logLimit
 	w.lg = &crashLog{lg, w, make(map[string]bool)}
 	w.again = ""
-	w.sup.sub.now = func() time.Time { return w.clock }
+	w.sup.sub.now = w.clock.now
 	w.sup.sub.resume(w.lg, lg.accepted, lg.unreadable)
 	for _, sl := range w.sup.slots {
 		store, err := openWithdrawalStore(filepath.Join(supDir, "withdrawals", strconv.Itoa(int(sl.w.DomainID))), sl.w.DomainID)
@@ -1127,7 +1147,7 @@ func (w *subWorld) boot() {
 			w.fail("the withdrawal store: %v", err)
 		}
 		sl.st.withdrawals = store
-		sl.st.now = func() time.Time { return w.clock }
+		sl.st.now = w.clock.now
 		sl.st.hold = func(time.Duration) {}
 		// This schedule reads the real clock.
 		sl.st.verify = verifyRetry{}
@@ -1276,7 +1296,7 @@ func (m *modelWorker) sync() bool {
 func (m *modelWorker) step() {
 	w := m.w
 	if m.conn == nil {
-		if w.clock.Before(m.backoff) {
+		if w.clock.now().Before(m.backoff) {
 			return
 		}
 		if !m.start() {
@@ -1429,7 +1449,7 @@ func (m *modelWorker) broken() {
 	_ = m.conn.Close()
 	err := <-m.done
 	m.conn = nil
-	m.backoff = m.w.clock.Add(3 * time.Second)
+	m.backoff = m.w.clock.now().Add(3 * time.Second)
 	if m.w.crash < 0 {
 		m.w.crash = 0
 		panic(worldCrash{})
@@ -1450,7 +1470,7 @@ func runSubWorld(t *testing.T, seed int64, counts map[string]int) {
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	r := rand.New(rand.NewSource(seed))
-	w := &subWorld{t: t, seed: seed, r: r, kp: testKeyPair(t), dir: dir, clock: time.Unix(1_000_000, 0), built: map[[4]uint64]*worldBatch{},
+	w := &subWorld{t: t, seed: seed, r: r, kp: testKeyPair(t), dir: dir, clock: worldClock{at: time.Unix(1_000_000, 0)}, built: map[[4]uint64]*worldBatch{},
 		work: map[uint32]*modelWorker{}, counts: counts, sends: map[types.Hash]*sendInfo{}, priced: r.Intn(2) == 0, inputCap: 10 + r.Intn(40), steep: r.Intn(3) == 0, level: r.Intn(3) == 0}
 	w.logLimit = int64([]int{2_000, 20_000, maxSendLogBytes}[r.Intn(3)])
 	w.fused = uint64(150_000 + r.Intn(3)*300_000)
@@ -1506,7 +1526,7 @@ func runSubWorld(t *testing.T, seed int64, counts map[string]int) {
 				w.reorg(1 + w.r.Intn(worldDepth))
 			}
 		}
-		w.clock = w.clock.Add(time.Second)
+		w.clock.add(time.Second)
 		w.guarded(func() { w.sup.sub.step(context.Background()) })
 		for _, d := range w.domains {
 			if w.chance(60) {
